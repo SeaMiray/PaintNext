@@ -1,0 +1,28 @@
+# Original commercial backup & local-only docs (never delete locally, never publish)
+Fluent_materializer_*.zip
+SPECIFICATION.md
+NEXT_IMPROVEMENTS_SPEC.md
+不具合.md
+改善案.md
+
+# Build artifacts & archives
+dist/
+*.zip
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Blender backup files
+*.blend1
+*.blend2
+*.blend@
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

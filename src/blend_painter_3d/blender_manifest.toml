@@ -1,0 +1,33 @@
+schema_version = "1.0.0"
+
+id = "blend_painter_3d"
+version = "1.0.0"
+name = "3D Blend Painter"
+tagline = "Fast procedural material, decal & PBR baking suite"
+maintainer = "PainterNext"
+type = "add-on"
+
+tags = ["Material", "Node", "Paint", "Bake"]
+
+blender_version_min = "5.3.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+copyright = [
+  "2026 PainterNext",
+]
+
+[permissions]
+files = "Import external node libraries and save baked textures"
+
+[build]
+paths_exclude_pattern = [
+  "/.git/",
+  "/.idea/",
+  "/.gitignore",
+  "__pycache__/",
+  "*.pyc",
+  "*.blend1",
+  "Thumbs.db",
+]
