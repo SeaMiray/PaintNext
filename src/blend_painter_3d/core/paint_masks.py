@@ -308,16 +308,20 @@ def _restore_surface_link_only(mat: bpy.types.Material, tree: bpy.types.NodeTree
     return True
 
 
-def _clear_ipaint_override_keys(mat: bpy.types.Material, entry: dict | None = None) -> None:
-    for key in (
-        "bp_paint_prev_ipaint_overridden",
-        "bp_paint_prev_ipaint_mode",
-        "bp_paint_prev_ipaint_canvas",
-        "bp_paint_prev_ipaint_canvas_ref",
-        "bp_paint_prev_scene_ref",
-    ):
-        if key in mat:
-            del mat[key]
+def _clear_ipaint_override_keys(mat: bpy.types.Material | None, entry: dict | None = None) -> None:
+    if mat is not None:
+        try:
+            for key in (
+                "bp_paint_prev_ipaint_overridden",
+                "bp_paint_prev_ipaint_mode",
+                "bp_paint_prev_ipaint_canvas",
+                "bp_paint_prev_ipaint_canvas_ref",
+                "bp_paint_prev_scene_ref",
+            ):
+                if key in mat:
+                    del mat[key]
+        except ReferenceError:
+            pass
     if entry is not None:
         entry.pop("ipaint_overridden", None)
         entry.pop("ipaint_mode", None)
@@ -348,14 +352,27 @@ def _backup_ipaint_override(
         entry["scene"] = scene
 
 
-def _restore_ipaint_override(mat: bpy.types.Material, entry: dict | None = None) -> None:
+def _restore_ipaint_override(mat: bpy.types.Material | None, entry: dict | None = None) -> None:
     """Restore temporary scene `image_paint` mode/canvas override back to user settings."""
-    overridden = bool(mat.get("bp_paint_prev_ipaint_overridden")) or bool((entry or {}).get("ipaint_overridden"))
+    mat_ok = mat is not None
+    if mat_ok:
+        try:
+            _ = mat.name
+        except ReferenceError:
+            mat = None
+            mat_ok = False
+    overridden = (bool(mat.get("bp_paint_prev_ipaint_overridden")) if mat_ok else False) or bool(
+        (entry or {}).get("ipaint_overridden")
+    )
     if not overridden:
         return
-    saved_mode = str(mat.get("bp_paint_prev_ipaint_mode", (entry or {}).get("ipaint_mode", "MATERIAL")))
+    saved_mode = str(
+        mat.get("bp_paint_prev_ipaint_mode", (entry or {}).get("ipaint_mode", "MATERIAL"))
+        if mat_ok
+        else (entry or {}).get("ipaint_mode", "MATERIAL")
+    )
     saved_canvas = (entry or {}).get("ipaint_canvas")
-    if saved_canvas is None:
+    if saved_canvas is None and mat_ok:
         ref = mat.get("bp_paint_prev_ipaint_canvas_ref")
         try:
             if isinstance(ref, bpy.types.Image) and ref.name in bpy.data.images:
@@ -368,7 +385,13 @@ def _restore_ipaint_override(mat: bpy.types.Material, entry: dict | None = None)
                 saved_canvas = bpy.data.images.get(cname)
 
     scene = (entry or {}).get("scene")
-    if scene is None:
+    if scene is not None:
+        try:
+            if scene.name not in bpy.data.scenes:
+                scene = None
+        except ReferenceError:
+            scene = None
+    if scene is None and mat_ok:
         sref = mat.get("bp_paint_prev_scene_ref")
         try:
             if isinstance(sref, bpy.types.Scene) and sref.name in bpy.data.scenes:
@@ -502,9 +525,11 @@ def _on_depsgraph_paint_mode_check(_scene, _depsgraph=None) -> None:
         mat = entry.get("mat")
         try:
             if mat is None or mat.as_pointer() != ptr:
+                _restore_ipaint_override(None, entry)
                 _ACTIVE_PAINT_PREVIEWS.pop(ptr, None)
                 continue
         except ReferenceError:
+            _restore_ipaint_override(None, entry)
             _ACTIVE_PAINT_PREVIEWS.pop(ptr, None)
             continue
         seen_ptrs.add(ptr)
@@ -548,6 +573,22 @@ def register_paint_handlers() -> None:
 
 def unregister_paint_handlers() -> None:
     global _SCAN_PERSISTED_PREVIEWS
+    for ptr, entry in list(_ACTIVE_PAINT_PREVIEWS.items()):
+        mat = entry.get("mat")
+        try:
+            if mat is not None and mat.as_pointer() == ptr:
+                restore_paint_preview(mat)
+            else:
+                _restore_ipaint_override(None, entry)
+        except ReferenceError:
+            _restore_ipaint_override(None, entry)
+        _ACTIVE_PAINT_PREVIEWS.pop(ptr, None)
+    for mat in list(bpy.data.materials):
+        try:
+            if mat.get("bp_paint_prev_active"):
+                restore_paint_preview(mat)
+        except ReferenceError:
+            continue
     _ACTIVE_PAINT_PREVIEWS.clear()
     _SCAN_PERSISTED_PREVIEWS = True
     bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
@@ -961,10 +1002,35 @@ def create_painted_mask(context: bpy.types.Context, mode: str = "Painted Mask") 
                 inner.image = mask_img
                 break
 
+    def _cleanup_failed_paint(op_node_ref=None) -> None:
+        if op_node_ref is not None and op_node_ref.id_data == tree:
+            try:
+                tree.nodes.remove(op_node_ref)
+            except (ReferenceError, RuntimeError):
+                pass
+        if paint_node is not None and paint_node.id_data == tree:
+            try:
+                tree.nodes.remove(paint_node)
+            except (ReferenceError, RuntimeError):
+                pass
+        if single_tree is not None and single_tree.name in bpy.data.node_groups and single_tree.users == 0:
+            try:
+                single_tree.use_fake_user = False
+                bpy.data.node_groups.remove(single_tree, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
+        if mask_img is not None and mask_img.name in bpy.data.images and mask_img.users == 0:
+            try:
+                mask_img.use_fake_user = False
+                bpy.data.images.remove(mask_img, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
+
     if previous is not None and mode in {"MULTIPLY", "DIFFERENCE"} and src_out is not None:
         op_group_name = "Multiply" if mode == "MULTIPLY" else "Difference"
         op_node = append_node_group(op_group_name, tree)
         if op_node is None or len(op_node.inputs) < 2 or len(op_node.outputs) < 1:
+            _cleanup_failed_paint(op_node)
             popup_message([f"Failed to append valid '{op_group_name}' node group."], icon="ERROR")
             return False
         op_node.location = (previous.location.x + 260.0, previous.location.y)
@@ -980,6 +1046,7 @@ def create_painted_mask(context: bpy.types.Context, mode: str = "Painted Mask") 
                 rest_lk = tree.links.new(src_out, tgt)
                 if was_muted:
                     rest_lk.is_muted = True
+            _cleanup_failed_paint(op_node)
             return False
         link_sockets(tree, paint_node, "Mask", op_node, 1)
         for tgt, was_muted in old_targets:

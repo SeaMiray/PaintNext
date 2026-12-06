@@ -34,13 +34,20 @@ def _blender_version(exe: Path) -> tuple[int, int] | None:
     return None
 
 
+def _dir_version_key(path: Path) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", path.name)]
+    return tuple(nums) if nums else (0,)
+
+
 def find_blender_exe(min_version: tuple[int, int] = (5, 3)) -> Path | None:
     """Resolve a Blender >= 5.3 binary via BLENDER_EXE, PATH, or standard install folders."""
     env_val = os.environ.get("BLENDER_EXE", "").strip()
     if env_val:
         p = Path(env_val)
         if p.is_file():
-            return p
+            ver = _blender_version(p)
+            if ver is not None and ver >= min_version:
+                return p
 
     candidates: list[Path] = []
     which_val = shutil.which("blender")
@@ -54,7 +61,7 @@ def find_blender_exe(min_version: tuple[int, int] = (5, 3)) -> Path | None:
                 continue
             bf_root = Path(base) / "Blender Foundation"
             if bf_root.is_dir():
-                for child in sorted(bf_root.glob("Blender*"), reverse=True):
+                for child in sorted(bf_root.glob("Blender*"), key=_dir_version_key, reverse=True):
                     candidates.append(child / "blender.exe")
             candidates.append(Path(base) / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe")
     elif sys.platform == "darwin":
@@ -127,13 +134,17 @@ def main() -> int:
         bad = [
             n
             for n in names
-            if "__pycache__" in n
-            or n.endswith(".pyc")
-            or n.endswith(".blend")
-            or n.endswith(".blend1")
-            or n.endswith("Thumbs.db")
-            or n.startswith("assets/thumbnails/")
-            or (n.startswith("assets/icons/") and not n.endswith("/") and not (Path(n).name.startswith("bp_") and n.endswith(".png")))
+            if (nl := n.lower())
+            and (
+                "__pycache__" in nl
+                or nl.endswith((".pyc", ".pyo", ".blend", ".blend1", ".ds_store", "thumbs.db"))
+                or nl.startswith("assets/thumbnails/")
+                or (
+                    nl.startswith("assets/icons/")
+                    and not nl.endswith("/")
+                    and not (Path(nl).name.startswith("bp_") and nl.endswith(".png"))
+                )
+            )
         ]
         if bad:
             print(f"ERROR: Unwanted build artifacts inside extension zip: {bad}", file=sys.stderr)

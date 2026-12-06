@@ -33,6 +33,9 @@ class BP_PT_View3DPreview(Panel):
         self.layout.label(text="", **icon_kw("bp_logo", "SHADING_TEXTURE"))
 
     def draw(self, context: bpy.types.Context) -> None:
+        props = get_scene_props(context)
+        if props is not None and props.is_baking:
+            self.layout.enabled = False
         draw_preview_switcher(self.layout, context)
         draw_channel_viewer(self.layout, context)
 
@@ -73,7 +76,7 @@ class BP_PT_View3DBaker(Panel):
             draw_wrapped_label(box, props.baking_error, context, icon="NONE")
             box.operator("bp.reset_baking", text="Clear Error", icon="X")
 
-        info = get_bake_preview_info(context)
+        info = get_bake_preview_info(context, from_ui=True)
 
         # 0. Game Engine Export Preset & Auto Shader Detection
         ebox = layout.box()
@@ -279,7 +282,7 @@ class BP_PT_View3DBaker(Panel):
         bake_col.operator_context = "INVOKE_DEFAULT"
         bake_col.operator("bp.bake_pbr", text="Bake PBR Maps", **icon_kw("bp_baker", "RENDER_STILL"))
 
-        can_toggle, is_baked_active = get_baked_toggle_status(getattr(context, "active_object", None))
+        can_toggle, is_baked_active = get_baked_toggle_status(getattr(context, "active_object", None), context)
         sw_col = layout.column(align=True)
         sw_col.scale_y = 1.1
         sw_col.enabled = can_toggle
@@ -312,6 +315,8 @@ class BP_PT_View3DDecals(Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         props = get_scene_props(context)
+        if props is not None and props.is_baking:
+            layout.enabled = False
 
         if props is not None:
             dbox = layout.box()
@@ -349,12 +354,17 @@ class BP_PT_View3DDecals(Panel):
         vis_all.empty_name = ""
 
         objs_list = list(col.objects)
+        vl_objs = getattr(getattr(context, "view_layer", None), "objects", None)
         for obj in objs_list[:20]:
             row = box.row(align=True)
             op_sel = row.operator("bp.select_decal_node", text=obj.name, icon="OUTLINER_OB_EMPTY")
             op_sel.empty_name = obj.name
             row.operator("bp.place_decal_modal", text="", icon="ORIENTATION_NORMAL").empty_name = obj.name
-            is_obj_hidden = obj.hide_get()
+            is_obj_hidden = (
+                obj.hide_get()
+                if (vl_objs is not None and obj.name in vl_objs)
+                else obj.hide_viewport
+            )
             vis_op = row.operator(
                 "bp.toggle_decal_visibility",
                 text="",
@@ -382,6 +392,8 @@ class BP_PT_View3DPaintMasks(Panel):
         props = get_scene_props(context)
         if props is None:
             return
+        if props.is_baking:
+            layout.enabled = False
 
         box = layout.box()
         box.label(text="Paint Mask Settings")
@@ -414,6 +426,8 @@ class BP_PT_View3DMasks(Panel):
         props = get_scene_props(context)
         if props is None:
             return
+        if props.is_baking:
+            layout.enabled = False
         obj = getattr(context, "active_object", None)
         oprops = get_object_props(obj) if (obj is not None and obj.type == "MESH") else None
 
@@ -458,6 +472,9 @@ class BP_PT_View3DModeling(Panel):
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
+        props = get_scene_props(context)
+        if props is not None and props.is_baking:
+            layout.enabled = False
         box = layout.box()
         box.label(text="Edit Mode Bevel Repair")
         col = box.column(align=True)
@@ -484,6 +501,9 @@ class BP_PT_View3DUserMaterials(Panel):
         self.layout.label(text="", **icon_kw("bp_saved_materials", "MATERIAL"))
 
     def draw(self, context: bpy.types.Context) -> None:
+        props = get_scene_props(context)
+        if props is not None and props.is_baking:
+            self.layout.enabled = False
         draw_user_materials_ui(self.layout, context)
 
 

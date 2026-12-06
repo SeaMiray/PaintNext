@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import re
 import struct
@@ -428,12 +429,12 @@ def should_load_as_udim(
 
 def _images_by_path(filepath: str, source: str) -> Iterator[bpy.types.Image]:
     """Find images by their original paths, accounting for linked libraries."""
-    target = Path(bpy.path.abspath(filepath))
+    target = os.path.normcase(os.path.normpath(bpy.path.abspath(filepath)))
     for image in bpy.data.images:
         if image.source != source:
             continue
         raw_path = image.filepath_raw or image.filepath
-        if raw_path and Path(bpy.path.abspath(raw_path, library=image.library)) == target:
+        if raw_path and os.path.normcase(os.path.normpath(bpy.path.abspath(raw_path, library=image.library))) == target:
             yield image
 
 
@@ -544,22 +545,36 @@ def _read_udim_tiles_via_copy(img: bpy.types.Image, tile_nums: list[int]) -> dic
     is_float = bool(getattr(img, "is_float", False))
     fmt = "OPEN_EXR" if is_float else "PNG"
     ext = "exr" if is_float else "png"
-    sc = getattr(bpy.context, "scene", None)
+    sc = getattr(bpy.context, "scene", None) or (bpy.data.scenes[0] if bpy.data.scenes else None)
     iset = sc.render.image_settings if sc is not None else None
     prev_iset = (
         (iset.file_format, iset.color_mode, iset.color_depth, iset.exr_codec)
-        if iset is not None and is_float
+        if iset is not None
         else None
     )
     try:
         with tempfile.TemporaryDirectory(prefix="bp_udim_sample_") as td:
             tmp_dir = Path(td)
             copy_im = img.copy()
-            if iset is not None and is_float:
-                iset.file_format = "OPEN_EXR"
-                iset.color_mode = "RGBA"
-                iset.color_depth = "32"
-                iset.exr_codec = "ZIP"
+            if (
+                not getattr(copy_im, "is_dirty", False)
+                and not getattr(copy_im, "has_data", False)
+                and not getattr(copy_im, "packed_files", ())
+            ):
+                try:
+                    copy_im.pack()
+                except RuntimeError:
+                    pass
+            if iset is not None:
+                if is_float:
+                    iset.file_format = "OPEN_EXR"
+                    iset.color_mode = "RGBA"
+                    iset.color_depth = "32"
+                    iset.exr_codec = "ZIP"
+                else:
+                    iset.file_format = "PNG"
+                    iset.color_mode = "RGBA"
+                    iset.color_depth = "16"
             copy_im.filepath_raw = str(tmp_dir / f"udim_tile.<UDIM>.{ext}")
             copy_im.file_format = fmt
             copy_im.save()
@@ -624,7 +639,11 @@ def read_udim_tile_rgba(img: bpy.types.Image, tile_num: int) -> tuple[np.ndarray
     if raw_fp:
         tile_raw = resolve_udim_tile_filepath(raw_fp, tile_num)
         abs_fp = Path(bpy.path.abspath(tile_raw, library=getattr(img, "library", None)))
-        if abs_fp.exists() and abs_fp.is_file():
+        try:
+            disk_ok = abs_fp.exists() and abs_fp.is_file()
+        except OSError:
+            disk_ok = False
+        if disk_ok:
             tmp_im = None
             try:
                 tmp_im = bpy.data.images.load(str(abs_fp), check_existing=False)
@@ -683,8 +702,11 @@ def read_all_udim_tiles_rgba(img: bpy.types.Image, tile_nums: list[int]) -> dict
             if raw_fp:
                 tile_raw = resolve_udim_tile_filepath(raw_fp, tnum)
                 abs_fp = Path(bpy.path.abspath(tile_raw, library=lib))
-                if abs_fp.exists() and abs_fp.is_file():
-                    disk_candidates.append((tnum, abs_fp))
+                try:
+                    if abs_fp.exists() and abs_fp.is_file():
+                        disk_candidates.append((tnum, abs_fp))
+                except OSError:
+                    pass
 
         tmp_ims: list[bpy.types.Image] = []
         try:
@@ -840,6 +862,8 @@ def get_image_content_token(img: bpy.types.Image | None, *, force_check: bool = 
 
     digest = h.hexdigest()
     meta_after = _collect_image_meta_key(img) if sz == (0, 0) else meta_key
+    if len(_IMG_CONTENT_CACHE) >= 256 and iptr not in _IMG_CONTENT_CACHE:
+        _IMG_CONTENT_CACHE.pop(next(iter(_IMG_CONTENT_CACHE)))
     _IMG_CONTENT_CACHE[iptr] = (meta_after, bool(getattr(img, "has_data", False)), digest)
     return digest
 
@@ -1000,22 +1024,25 @@ def write_png_u16_gray(path: Path, arr_rgba: np.ndarray) -> None:
 def _write_exr_tile(path: Path, arr_rgba: np.ndarray) -> None:
     """Write a float32 RGBA tile via a temporary OpenEXR image for HDR values outside [0, 1]."""
     h, w = arr_rgba.shape[0], arr_rgba.shape[1]
-    sc = bpy.context.scene
-    iset = sc.render.image_settings
-    prev_iset = (iset.file_format, iset.color_mode, iset.color_depth, iset.exr_codec)
+    sc = getattr(bpy.context, "scene", None) or (bpy.data.scenes[0] if bpy.data.scenes else None)
+    iset = sc.render.image_settings if sc is not None else None
+    prev_iset = (iset.file_format, iset.color_mode, iset.color_depth, iset.exr_codec) if iset is not None else None
     tmp = bpy.data.images.new("#bp_tmp_exr_tile", w, h, alpha=True, float_buffer=True, is_data=True)
     try:
         tmp.colorspace_settings.name = "Non-Color"
-        tmp.pixels.foreach_set(np.ascontiguousarray(arr_rgba, dtype=np.float32).ravel())
-        iset.file_format = "OPEN_EXR"
-        iset.color_mode = "RGBA"
-        iset.color_depth = "32"
-        iset.exr_codec = "ZIP"
+        clean_rgba = np.nan_to_num(arr_rgba, nan=0.0, posinf=65504.0, neginf=-65504.0)
+        tmp.pixels.foreach_set(np.ascontiguousarray(clean_rgba, dtype=np.float32).ravel())
+        if iset is not None:
+            iset.file_format = "OPEN_EXR"
+            iset.color_mode = "RGBA"
+            iset.color_depth = "32"
+            iset.exr_codec = "ZIP"
         tmp.filepath_raw = str(path)
         tmp.file_format = "OPEN_EXR"
         tmp.save()
     finally:
-        iset.file_format, iset.color_mode, iset.color_depth, iset.exr_codec = prev_iset
+        if prev_iset is not None and iset is not None:
+            iset.file_format, iset.color_mode, iset.color_depth, iset.exr_codec = prev_iset
         if tmp.name in bpy.data.images:
             bpy.data.images.remove(tmp, do_unlink=True)
 

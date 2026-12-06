@@ -125,6 +125,7 @@ class BP_OT_BakePBR(Operator):
         self._window_manager = context.window_manager
         self._scene_key = context.scene.as_pointer()
         self._cancel_requested = False
+        self._in_step = False
         self._timer = None
         self._awaiting_redraw = True
         self._next_step_after = 0.0
@@ -152,6 +153,10 @@ class BP_OT_BakePBR(Operator):
         self._redraw(context)
 
     def cancel(self, context):
+        if getattr(self, "_in_step", False):
+            # Avoid closing the generator while bpy.ops.object.bake is executing (e.g. auto-save save_pre).
+            self._cancel_requested = True
+            return
         try:
             self._runner.abort_and_rollback()
         finally:
@@ -169,23 +174,39 @@ class BP_OT_BakePBR(Operator):
                 self._awaiting_redraw = False
                 self._redraw(context)
                 return {"RUNNING_MODAL"}
+            self._in_step = True
             try:
-                if self._runner.step_next():
+                has_more = self._runner.step_next()
+                if self._cancel_requested:
+                    self._in_step = False
+                    self.cancel(context)
+                    return {"CANCELLED"}
+                if has_more:
                     self._awaiting_redraw = True
                     self._next_step_after = time.perf_counter() + 0.015
                     self._redraw(context)
                     return {"RUNNING_MODAL"}
                 success = self._runner.commit_and_finish()
             except Exception:
+                self._in_step = False
                 self.cancel(context)
                 raise
+            finally:
+                self._in_step = False
             self._close(context)
             return {"FINISHED"} if success else {"CANCELLED"}
-        # Allow clicks over the sidebar to reach the in-progress Cancel Bake button.
-        if event.type == "LEFTMOUSE" and context.area and context.area.type == "VIEW_3D":
-            if any(region.type == "UI" and region.x <= event.mouse_x < region.x + region.width
-                   and region.y <= event.mouse_y < region.y + region.height for region in context.area.regions):
-                return {"PASS_THROUGH"}
+        # Allow clicks over any 3D View UI sidebar (where non-cancel panels are disabled) to hit Cancel Bake.
+        if event.type == "LEFTMOUSE" and context.screen is not None:
+            for area in context.screen.areas:
+                if area.type != "VIEW_3D":
+                    continue
+                if any(
+                    region.type == "UI"
+                    and region.x <= event.mouse_x < region.x + region.width
+                    and region.y <= event.mouse_y < region.y + region.height
+                    for region in area.regions
+                ):
+                    return {"PASS_THROUGH"}
         return {"RUNNING_MODAL"}
 
 
@@ -201,7 +222,10 @@ class BP_OT_CancelBake(Operator):
         return context.scene is not None and context.scene.as_pointer() in _ACTIVE_BAKES
 
     def execute(self, context):
-        _ACTIVE_BAKES[context.scene.as_pointer()]._cancel_requested = True
+        active = _ACTIVE_BAKES.get(context.scene.as_pointer()) if context.scene is not None else None
+        if active is None:
+            return {"CANCELLED"}
+        active._cancel_requested = True
         return {"FINISHED"}
 
 
@@ -235,7 +259,7 @@ class BP_OT_ToggleBakedMaterial(Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = getattr(context, "active_object", None)
-        return obj is not None and obj.type == "MESH" and bool(obj.data.materials)
+        return obj is not None and obj.type == "MESH" and obj.data is not None and bool(obj.data.materials)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         from ..core import baker
@@ -252,7 +276,14 @@ class BP_OT_ResetBaking(Operator):
     bl_options = {"INTERNAL"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        props = getattr(context.scene, "bp_props", None)
+        scene = getattr(context, "scene", None)
+        if scene is not None:
+            active = _ACTIVE_BAKES.get(scene.as_pointer())
+            if active is not None:
+                active.cancel(context)
+                if getattr(active, "_in_step", False):
+                    return {"FINISHED"}
+        props = getattr(scene, "bp_props", None) if scene is not None else None
         if props is not None:
             props.is_baking = False
             props.bake_loading = False
@@ -335,7 +366,11 @@ class BP_OT_OpenBakeOutputFolder(Operator):
             bpy.ops.wm.path_open(filepath=str(folder))
         except RuntimeError:
             if hasattr(os, "startfile"):
-                os.startfile(str(folder))
+                try:
+                    os.startfile(str(folder))
+                except OSError as exc:
+                    self.report({"ERROR"}, f"Cannot open bake folder '{folder}': {exc}")
+                    return {"CANCELLED"}
         return {"FINISHED"}
 
 

@@ -82,7 +82,7 @@ class BP_PT_ShaderPreview(Panel):
         if mat is None:
             return
 
-        report = shader_stats.analyze_material(mat, obj=getattr(context, "active_object", None))
+        report = shader_stats.analyze_material(mat, obj=getattr(context, "active_object", None), from_ui=True)
         box = layout.box()
         hdr = box.row(align=True)
         hdr.label(text=f"EEVEE Budget: {report.tier}", icon=report.icon)
@@ -233,7 +233,7 @@ class BP_PT_ShaderQuickTools(Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         obj = getattr(context, "active_object", None)
-        tree = get_edit_node_tree(context)
+        tree = get_edit_node_tree(context, allow_linked=True)
         active_node = tree.nodes.active if tree is not None else None
 
         from ..core.baker import is_smart_cache_node
@@ -295,7 +295,7 @@ class BP_PT_ShaderQuickTools(Panel):
                 if obj is not None and obj.type == "MESH" and obj.data is not None:
                     attrs = obj.data.attributes
                     has_curv = attrs.get("bp_edges") is not None and attrs.get("bp_cavity") is not None
-                    is_stale = has_curv and curvature.is_curvature_stale(obj, max_verts=50000)
+                    is_stale = has_curv and curvature.is_curvature_stale(obj, max_verts=50000, from_ui=True)
                     if curvature.get_live_curvature(obj, enabled=True) is not None:
                         curv_msg = "Curvature: Live (Modifier)"
                         curv_icon = "NODETREE"
@@ -348,6 +348,7 @@ class BP_PT_ShaderQuickTools(Panel):
                     text="",
                     icon="HIDE_ON" if col_hidden else "HIDE_OFF",
                 ).empty_name = ""
+                vl_objs = getattr(getattr(context, "view_layer", None), "objects", None)
                 for dnode in decal_nodes[:6]:
                     proj_obj = decal_engine.get_decal_projector(dnode)
                     proj_name = proj_obj.name if proj_obj is not None else dnode.node_tree.get("bp_projector_name", "")
@@ -357,7 +358,14 @@ class BP_PT_ShaderQuickTools(Panel):
                     op_emp.node_name = dnode.name
                     if proj_name:
                         proj_obj = proj_obj or bpy.data.objects.get(proj_name)
-                        is_hidden = proj_obj.hide_get() if proj_obj else False
+                        if proj_obj is not None:
+                            is_hidden = (
+                                proj_obj.hide_get()
+                                if (vl_objs is not None and proj_obj.name in vl_objs)
+                                else proj_obj.hide_viewport
+                            )
+                        else:
+                            is_hidden = False
                         vis_op = row.operator(
                             "bp.toggle_decal_visibility",
                             text="",

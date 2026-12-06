@@ -29,9 +29,20 @@ _STABLE_NODE_IDS: dict[str, int] = {}
 _FILTERED_ENUM_KEY: tuple | None = None
 
 
+_CATEGORY_ID_INDEX: dict[str, int] = {
+    cat_id: idx for idx, (cat_id, _lbl, _ico, _def) in enumerate(LIBRARY_CATEGORIES, start=1)
+}
+_BIP2_MAX_DIM = 4096
+_BIP2_MAX_PIXELS = _BIP2_MAX_DIM * _BIP2_MAX_DIM
+
+
 def invalidate_library_cache() -> None:
-    """Clear cached library index & external .blend discovery state."""
-    global _FILTERED_ENUM_KEY, _thumbnail_index_scanned
+    """Clear cached library index, thumbnail previews, & external .blend discovery state."""
+    global _FILTERED_ENUM_KEY, _thumbnail_index_scanned, _thumb_preview_collection
+    if _thumb_preview_collection is not None:
+        bpy.utils.previews.remove(_thumb_preview_collection)
+        _thumb_preview_collection = None
+    _FULL_PREVIEW_LOADED.clear()
     _thumbnail_index.clear()
     _THUMB_TAGS.clear()
     _THUMB_BY_NAME.clear()
@@ -45,41 +56,58 @@ def invalidate_library_cache() -> None:
 
 def _read_bip2(filepath: Path, load_image: bool = True) -> dict | None:
     """Decode BIP2 header and zlib-compressed icon (and optional full preview) RGBA arrays using NumPy."""
-    with open(filepath, "rb") as fh:
-        magic = fh.read(4)
-        if magic != b"BIP2":
-            return None
-        count = struct.unpack(">B", fh.read(1))[0]
-        if count <= 0:
-            return None
+    try:
+        with open(filepath, "rb") as fh:
+            magic = fh.read(4)
+            if magic != b"BIP2":
+                return None
+            cnt_raw = fh.read(1)
+            if len(cnt_raw) != 1:
+                return None
+            count = struct.unpack(">B", cnt_raw)[0]
+            if count <= 0:
+                return None
 
-        entries: list[tuple[int, int, int]] = []
-        for _ in range(count):
-            w, h, length = struct.unpack(">HHI", fh.read(8))
-            entries.append((w, h, length))
+            entries: list[tuple[int, int, int]] = []
+            for _ in range(count):
+                hdr = fh.read(8)
+                if len(hdr) != 8:
+                    return None
+                w, h, length = struct.unpack(">HHI", hdr)
+                if w <= 0 or h <= 0 or w > _BIP2_MAX_DIM or h > _BIP2_MAX_DIM or w * h > _BIP2_MAX_PIXELS:
+                    return None
+                entries.append((w, h, length))
 
-        icon_w, icon_h, icon_len = entries[0]
-        icon_bytes = zlib.decompress(fh.read(icon_len))
-        if len(icon_bytes) != icon_w * icon_h * 4:
-            return None
-        icon_pixels = np.ascontiguousarray(np.frombuffer(icon_bytes, dtype="<i4"), dtype=np.int32)
+            icon_w, icon_h, icon_len = entries[0]
+            icon_comp = fh.read(icon_len)
+            if len(icon_comp) != icon_len:
+                return None
+            icon_bytes = zlib.decompress(icon_comp)
+            if len(icon_bytes) != icon_w * icon_h * 4:
+                return None
+            icon_pixels = np.ascontiguousarray(np.frombuffer(icon_bytes, dtype="<i4"), dtype=np.int32)
 
-        if not load_image:
-            return {
-                "icon_size": (icon_w, icon_h),
-                "icon_pixels": icon_pixels,
-                "image_size": None,
-                "image_pixels": None,
-            }
+            if not load_image:
+                return {
+                    "icon_size": (icon_w, icon_h),
+                    "icon_pixels": icon_pixels,
+                    "image_size": None,
+                    "image_pixels": None,
+                }
 
-        if count == 1:
-            img_w, img_h, img_bytes = icon_w, icon_h, icon_bytes
-        else:
-            # Skip intermediate mip entries if any and read last (largest) entry
-            for _mid_w, _mid_h, mid_len in entries[1:-1]:
-                fh.seek(mid_len, io.SEEK_CUR)
-            img_w, img_h, img_len = entries[-1]
-            img_bytes = zlib.decompress(fh.read(img_len))
+            if count == 1:
+                img_w, img_h, img_bytes = icon_w, icon_h, icon_bytes
+            else:
+                # Skip intermediate mip entries if any and read last (largest) entry
+                for _mid_w, _mid_h, mid_len in entries[1:-1]:
+                    fh.seek(mid_len, io.SEEK_CUR)
+                img_w, img_h, img_len = entries[-1]
+                img_comp = fh.read(img_len)
+                if len(img_comp) != img_len:
+                    return None
+                img_bytes = zlib.decompress(img_comp)
+    except (OSError, struct.error, zlib.error, ValueError):
+        return None
 
     if len(img_bytes) != img_w * img_h * 4:
         return None
@@ -124,7 +152,10 @@ def _load_preview_into_collection(
                 prev.image_pixels.foreach_set(data["icon_pixels"])
             return prev
 
-    prev = collection.load(key, str(filepath), "IMAGE")
+    try:
+        prev = collection.load(key, str(filepath), "IMAGE")
+    except (RuntimeError, OSError, ValueError):
+        prev = collection.new(key)
     _FULL_PREVIEW_LOADED.add(key)
     return prev
 
@@ -193,6 +224,7 @@ def scan_thumbnail_index(force: bool = False) -> list[tuple[str, str, Path]]:
         index_json = ext_thumbs / "index.json"
         if index_json.is_file():
             try:
+                ext_thumbs_resolved = ext_thumbs.resolve()
                 payload = json.loads(index_json.read_text(encoding="utf-8"))
                 raw_entries = payload.get("entries", []) if isinstance(payload, dict) else []
                 for item in raw_entries:
@@ -203,7 +235,12 @@ def scan_thumbnail_index(force: bool = False) -> list[tuple[str, str, Path]]:
                     blob_rel = str(item.get("blob", ""))
                     if not cat_id or not node_name or not blob_rel:
                         continue
-                    blob_path = ext_thumbs / blob_rel
+                    try:
+                        blob_path = (ext_thumbs / blob_rel).resolve()
+                        if not blob_path.is_relative_to(ext_thumbs_resolved):
+                            continue
+                    except (OSError, ValueError):
+                        continue
                     if blob_path.is_file():
                         entries.append((cat_id, node_name, blob_path))
                         seen_ext.add((cat_id, node_name))
@@ -334,15 +371,16 @@ def record_recent_node(node_name, context):
 
 
 def get_category_enum_items(_self, context) -> list[tuple[str, str, str, str, int]]:
-    """Dynamic EnumProperty callback listing ALL_ENABLED + enabled categories."""
+    """Dynamic EnumProperty callback listing ALL_ENABLED + enabled categories with stable enum indices."""
     prefs = get_addon_preferences(context)
     enabled = get_enabled_categories(prefs)
     items: list[tuple[str, str, str, str, int]] = [
         ("ALL", "All Enabled", "Show nodes from all enabled categories", "ALIGN_JUSTIFY", 0),
         ("RECENT", "Recent", "Recently inserted library nodes", "TIME", 100),
     ]
-    for idx, (cat_id, label, icon) in enumerate(enabled, start=1):
-        items.append((cat_id, label, f"{label} library nodes", icon, idx))
+    for fallback_idx, (cat_id, label, icon) in enumerate(enabled, start=1):
+        stable_idx = _CATEGORY_ID_INDEX.get(cat_id, 1000 + fallback_idx)
+        items.append((cat_id, label, f"{label} library nodes", icon, stable_idx))
     _ENUM_CACHE["categories"] = items
     return items
 
@@ -350,7 +388,7 @@ def get_category_enum_items(_self, context) -> list[tuple[str, str, str, str, in
 def get_filtered_library_items(_self, context) -> list[tuple[str, str, str, int, int]]:
     """Dynamic EnumProperty callback for searchable, favorite-able icon view."""
     global _FILTERED_ENUM_KEY
-    props = get_scene_props(context)
+    props = _self if isinstance(_self, bpy.types.PropertyGroup) else get_scene_props(context)
     prefs = get_addon_preferences(context)
 
     search_query = (props.library_search if props else "").casefold().split()

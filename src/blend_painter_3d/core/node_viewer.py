@@ -53,6 +53,7 @@ _TEMP_NODE = "bp_solo_temporary"
 _TEMP_IFACE_PROP = "bp_solo_temp_iface_ids"
 _TEMP_IFACE_NAME = "#bp_temp_solo_out"
 _SAVED_PREVIEW_SPECS = []
+_EVER_USED_IN_SESSION = False
 
 
 def _remove_iface_socket(tree, identifier):
@@ -67,15 +68,29 @@ def _remove_iface_socket(tree, identifier):
         del tree[_TEMP_IFACE_PROP]
 
 
+def _get_live_preview(mat):
+    if mat is None:
+        return None
+    ptr = mat.as_pointer()
+    preview = _ACTIVE_PREVIEWS.get(ptr)
+    if preview is None:
+        return None
+    try:
+        if preview.mat == mat:
+            return preview
+    except ReferenceError:
+        pass
+    _ACTIVE_PREVIEWS.pop(ptr, None)
+    _cleanup_preview(preview)
+    return None
+
+
 def preview_mode(mat):
-    preview = _ACTIVE_PREVIEWS.get(mat.as_pointer())
+    preview = _get_live_preview(mat)
     return preview.mode if preview else ""
 
 
-def restore_solo_preview(mat):
-    preview = _ACTIVE_PREVIEWS.pop(mat.as_pointer(), None)
-    if preview is None:
-        return False
+def _cleanup_preview(preview):
     for tree, surface, source, muted in preview.backups:
         try:
             for link in list(surface.links):
@@ -84,37 +99,64 @@ def restore_solo_preview(mat):
                 tree.links.new(source, surface).is_muted = muted
             if _RESTORE_ANCHOR in surface.node:
                 del surface.node[_RESTORE_ANCHOR]
-        except ReferenceError:
+        except (ReferenceError, RuntimeError):
             pass
     for tree, ident in reversed(preview.temp_iface_sockets):
         try:
             _remove_iface_socket(tree, ident)
         except (ReferenceError, RuntimeError):
             pass
+    # Keep any temporary NodeGroupOutput that another active solo preview still links into.
+    shared_temp_gouts = set()
+    for other in _ACTIVE_PREVIEWS.values():
+        if other is preview:
+            continue
+        for o_tree, o_node in other.temp_nodes:
+            try:
+                if o_node.type == "GROUP_OUTPUT":
+                    shared_temp_gouts.add((o_tree.as_pointer(), o_node.as_pointer()))
+            except ReferenceError:
+                pass
     for tree, node in reversed(preview.temp_nodes):
         try:
+            if node.type == "GROUP_OUTPUT" and (tree.as_pointer(), node.as_pointer()) in shared_temp_gouts:
+                continue
+            if node.type == "GROUP_OUTPUT" and any(inp.is_linked for inp in node.inputs):
+                continue
             if node.id_data == tree:
                 tree.nodes.remove(node)
-        except ReferenceError:
+        except (ReferenceError, RuntimeError):
             pass
     for group in reversed(preview.temp_node_groups):
-        if group.users == 0:
-            bpy.data.node_groups.remove(group)
+        try:
+            if group.users == 0:
+                bpy.data.node_groups.remove(group)
+        except (ReferenceError, RuntimeError):
+            pass
+
+
+def restore_solo_preview(mat):
+    ptr = mat.as_pointer()
+    preview = _ACTIVE_PREVIEWS.pop(ptr, None)
+    if preview is None:
+        return False
+    _cleanup_preview(preview)
     return True
 
 
 @persistent
 def restore_all_solo_previews(*_args):
-    for pointer, preview in tuple(_ACTIVE_PREVIEWS.items()):
-        try:
-            restore_solo_preview(preview.mat)
-        except ReferenceError:
-            _ACTIVE_PREVIEWS.pop(pointer, None)
+    for pointer in tuple(_ACTIVE_PREVIEWS.keys()):
+        preview = _ACTIVE_PREVIEWS.pop(pointer, None)
+        if preview is not None:
+            _cleanup_preview(preview)
 
 
 @persistent
 def _restore_undo_snapshot(*_args):
     # Blender can restore an earlier edit whose snapshot still contains a viewer.
+    if not _ACTIVE_PREVIEWS and not _EVER_USED_IN_SESSION:
+        return
     _ACTIVE_PREVIEWS.clear()
     _SAVED_PREVIEW_SPECS.clear()
     for mat in bpy.data.materials:
@@ -158,8 +200,23 @@ def _restore_undo_snapshot(*_args):
 
 @persistent
 def _on_load_pre(*_args):
+    global _EVER_USED_IN_SESSION
     _SAVED_PREVIEW_SPECS.clear()
     restore_all_solo_previews()
+    _EVER_USED_IN_SESSION = False
+
+
+@persistent
+def _on_load_post(*_args):
+    global _EVER_USED_IN_SESSION
+    # Detect if a loaded .blend somehow saved leftover solo anchors/temp nodes.
+    _EVER_USED_IN_SESSION = any(
+        any(n.get(_RESTORE_ANCHOR) is not None or n.get(_TEMP_NODE) for n in m.node_tree.nodes)
+        for m in bpy.data.materials
+        if m.node_tree is not None
+    ) or any(
+        ng.get(_TEMP_NODE) or _TEMP_IFACE_PROP in ng for ng in bpy.data.node_groups
+    )
 
 
 @persistent
@@ -213,6 +270,8 @@ def register_viewer_handlers():
             handlers.append(_restore_undo_snapshot)
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
     if _on_save_pre not in bpy.app.handlers.save_pre:
         bpy.app.handlers.save_pre.append(_on_save_pre)
     if _on_save_post not in bpy.app.handlers.save_post:
@@ -220,7 +279,9 @@ def register_viewer_handlers():
 
 
 def unregister_viewer_handlers():
+    global _EVER_USED_IN_SESSION
     restore_all_solo_previews()
+    _EVER_USED_IN_SESSION = False
     for handlers in _handlers():
         if restore_all_solo_previews in handlers:
             handlers.remove(restore_all_solo_previews)
@@ -230,6 +291,8 @@ def unregister_viewer_handlers():
     _SAVED_PREVIEW_SPECS.clear()
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
     if _on_save_pre in bpy.app.handlers.save_pre:
         bpy.app.handlers.save_pre.remove(_on_save_pre)
     if _on_save_post in bpy.app.handlers.save_post:
@@ -321,6 +384,9 @@ def _nested_solo_source(preview, root, edit_tree, node, context, chain=None):
         output = _find_active_group_output(sub_nt)
         if output is None:
             output = preview.add_node(sub_nt, "NodeGroupOutput", "gout")
+            output[_TEMP_NODE] = True
+        elif output.get(_TEMP_NODE):
+            preview.temp_nodes.append((sub_nt, output))
         kind = "NodeSocketShader" if source.type == "SHADER" else "NodeSocketColor"
         item = sub_nt.interface.new_socket(name=_TEMP_IFACE_NAME, in_out="OUTPUT", socket_type=kind)
         preview.temp_iface_sockets.append((sub_nt, item.identifier))
@@ -386,10 +452,10 @@ def set_preview(context, mode, *, clip_check=False, node=None, _mat=None, _edit_
     if mat is None or mat.node_tree is None or mat.library is not None:
         return False
     tree = mat.node_tree
-    current = _ACTIVE_PREVIEWS.get(mat.as_pointer())
+    current = _get_live_preview(mat)
     edit_tree = None
     if mode == "SOLO":
-        edit_tree = _edit_tree or get_edit_node_tree(context)
+        edit_tree = _edit_tree or get_edit_node_tree(context, allow_linked=True)
         selected = node or (edit_tree.nodes.active if edit_tree is not None else None)
         if _edit_tree is not None:
             node = selected if selected and selected.id_data == edit_tree else None
@@ -408,6 +474,8 @@ def set_preview(context, mode, *, clip_check=False, node=None, _mat=None, _edit_
         restore_paint_preview(mat)
     preview = _Preview(mat, mode, node, clip_check, edit_tree=edit_tree)
     active = tree.nodes.active
+    global _EVER_USED_IN_SESSION
+    _EVER_USED_IN_SESSION = True
     _ACTIVE_PREVIEWS[mat.as_pointer()] = preview
     try:
         source = None

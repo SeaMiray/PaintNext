@@ -11,6 +11,7 @@ from .context_utils import get_scene_props
 from .node_builders import mix_sockets
 
 _FEATURE_CACHE: dict[int, tuple[int, tuple[str, ...], "ShaderExportFeatures"]] = {}
+_UI_FEATURE_CACHE: dict[int, tuple[int, int, int, "ShaderExportFeatures"]] = {}
 _CACHE_HITS: int = 0
 _CACHE_HANDLER_NAMES = ("load_pre", "load_post", "undo_post", "redo_post")
 
@@ -18,6 +19,7 @@ _CACHE_HANDLER_NAMES = ("load_pre", "load_post", "undo_post", "redo_post")
 def invalidate_cache() -> None:
     """Clear cached shader export feature reports."""
     _FEATURE_CACHE.clear()
+    _UI_FEATURE_CACHE.clear()
 
 
 @persistent
@@ -232,7 +234,7 @@ def _follow_reroutes(
             lk = _first_active_link(cur.node.inputs[0], link_maps)
             cur = lk.from_socket if lk is not None else None
             continue
-        if cur.node.type == "GROUP" and getattr(cur.node, "mute", False):
+        if cur.node.type in {"GROUP", "MIX_SHADER"} and getattr(cur.node, "mute", False):
             ptr = cur.as_pointer()
             if ptr in seen:
                 return None
@@ -241,6 +243,8 @@ def _follow_reroutes(
                 (ilk.from_socket for ilk in cur.node.internal_links if ilk.to_socket == cur),
                 None,
             )
+            if in_sock is None and cur.node.type == "MIX_SHADER" and len(cur.node.inputs) > 1:
+                in_sock = cur.node.inputs[1]
             if in_sock is None:
                 return None
             glk = _first_active_link(in_sock, link_maps)
@@ -415,9 +419,10 @@ def _check_alpha_socket(
         elif node.type == "MIX" and node.data_type in {"FLOAT", "RGBA"}:
             f_in, a_in, b_in, _ = mix_sockets(node)
             fv = resolve_constant_scalar(f_in, group_stack, visited_groups=visited_groups, link_maps=link_maps)
+            is_mix_blend = node.data_type == "FLOAT" or getattr(node, "blend_type", "MIX") == "MIX"
             if fv is not None and fv <= 1e-6:
                 result = _check_alpha_socket(a_in, group_stack, depth + 1, visiting, memo, visited_groups, link_maps)
-            elif fv is not None and fv >= 1.0 - 1e-6:
+            elif is_mix_blend and fv is not None and fv >= 1.0 - 1e-6:
                 result = _check_alpha_socket(b_in, group_stack, depth + 1, visiting, memo, visited_groups, link_maps)
             else:
                 result = (
@@ -427,9 +432,10 @@ def _check_alpha_socket(
         elif node.type == "MIX_RGB":
             f_in, a_in, b_in = node.inputs[0], node.inputs[1], node.inputs[2]
             fv = resolve_constant_scalar(f_in, group_stack, visited_groups=visited_groups, link_maps=link_maps)
+            is_mix_blend = getattr(node, "blend_type", "MIX") == "MIX"
             if fv is not None and fv <= 1e-6:
                 result = _check_alpha_socket(a_in, group_stack, depth + 1, visiting, memo, visited_groups, link_maps)
-            elif fv is not None and fv >= 1.0 - 1e-6:
+            elif is_mix_blend and fv is not None and fv >= 1.0 - 1e-6:
                 result = _check_alpha_socket(b_in, group_stack, depth + 1, visiting, memo, visited_groups, link_maps)
             else:
                 result = (
@@ -528,9 +534,10 @@ def _check_nonzero_socket(
         elif node.type == "MIX" and node.data_type in {"FLOAT", "RGBA"}:
             f_in, a_in, b_in, _ = mix_sockets(node)
             fv = resolve_constant_scalar(f_in, group_stack, visited_groups=visited_groups, link_maps=link_maps)
+            is_mix_blend = node.data_type == "FLOAT" or getattr(node, "blend_type", "MIX") == "MIX"
             if fv is not None and fv <= 1e-6:
                 result = _check_nonzero_socket(a_in, group_stack, is_color, depth + 1, visiting, memo, visited_groups, link_maps)
-            elif fv is not None and fv >= 1.0 - 1e-6:
+            elif is_mix_blend and fv is not None and fv >= 1.0 - 1e-6:
                 result = _check_nonzero_socket(b_in, group_stack, is_color, depth + 1, visiting, memo, visited_groups, link_maps)
             else:
                 result = (
@@ -540,9 +547,10 @@ def _check_nonzero_socket(
         elif node.type == "MIX_RGB":
             f_in, a_in, b_in = node.inputs[0], node.inputs[1], node.inputs[2]
             fv = resolve_constant_scalar(f_in, group_stack, visited_groups=visited_groups, link_maps=link_maps)
+            is_mix_blend = getattr(node, "blend_type", "MIX") == "MIX"
             if fv is not None and fv <= 1e-6:
                 result = _check_nonzero_socket(a_in, group_stack, is_color, depth + 1, visiting, memo, visited_groups, link_maps)
-            elif fv is not None and fv >= 1.0 - 1e-6:
+            elif is_mix_blend and fv is not None and fv >= 1.0 - 1e-6:
                 result = _check_nonzero_socket(b_in, group_stack, is_color, depth + 1, visiting, memo, visited_groups, link_maps)
             else:
                 result = (
@@ -626,7 +634,12 @@ def _node_feature_socket_sig(
         parts.append(("image", img.name, img.colorspace_settings.name if hasattr(img, "colorspace_settings") else ""))
 
     for idx, s in enumerate(node.inputs):
-        is_unlinked = (s.as_pointer() not in in_links) if in_links is not None else (_first_active_link(s) is None)
+        lk = in_links.get(s.as_pointer()) if in_links is not None else _first_active_link(s)
+        is_unlinked = lk is None or (
+            lk.from_node is not None
+            and (lk.from_node.type == "REROUTE" or (lk.from_node.type in {"GROUP", "MIX_SHADER"} and getattr(lk.from_node, "mute", False)))
+            and _follow_reroutes(s) is None
+        )
         if is_unlinked:
             kv = _default_val_key(s)
             if kv is not None:
@@ -741,6 +754,8 @@ def _compute_feature_signature(
 def analyze_material_export_features(
     mat: bpy.types.Material | None,
     force: bool = False,
+    *,
+    from_ui: bool = False,
 ) -> ShaderExportFeatures:
     """Inspect a single Material's Surface shader graph for Alpha, Emission, and bake compatibility."""
     global _CACHE_HITS
@@ -749,13 +764,42 @@ def analyze_material_export_features(
 
     nt = mat.node_tree
     ptr = nt.as_pointer()
+    from . import node_viewer
+
+    solo_preview = node_viewer._ACTIVE_PREVIEWS.get(mat.as_pointer())
+    if solo_preview is not None:
+        try:
+            if solo_preview.mat != mat:
+                solo_preview = None
+        except ReferenceError:
+            solo_preview = None
+
+    ui_epoch = -1
+    if from_ui and not force and solo_preview is None:
+        from .shader_stats import tree_edit_epoch
+
+        ui_epoch = tree_edit_epoch()
+        ui_cached = _UI_FEATURE_CACHE.get(ptr)
+        if (
+            ui_cached is not None
+            and ui_cached[0] == ui_epoch
+            and ui_cached[1] == len(nt.nodes)
+            and ui_cached[2] == len(nt.links)
+        ):
+            _CACHE_HITS += 1
+            return ui_cached[3]
+
     link_maps: dict[int, dict[int, bpy.types.NodeLink]] = {}
-    if not force:
+    if not force and solo_preview is None:
         cached = _FEATURE_CACHE.get(ptr)
         if cached is not None:
             cached_sig, cached_groups, cached_feat = cached
             if _compute_feature_signature(nt, cached_groups, link_maps=link_maps) == cached_sig:
                 _CACHE_HITS += 1
+                if from_ui:
+                    if len(_UI_FEATURE_CACHE) >= 128:
+                        _UI_FEATURE_CACHE.clear()
+                    _UI_FEATURE_CACHE[ptr] = (ui_epoch, len(nt.nodes), len(nt.links), cached_feat)
                 return cached_feat
 
     visited_groups: set[str] = set()
@@ -763,21 +807,44 @@ def analyze_material_export_features(
     if mat_out is None:
         result = ShaderExportFeatures()
         sig = _compute_feature_signature(nt, (), link_maps=link_maps)
-        if sig is not None:
+        if sig is not None and solo_preview is None:
             if len(_FEATURE_CACHE) >= 128:
                 _FEATURE_CACHE.pop(next(iter(_FEATURE_CACHE)))
             _FEATURE_CACHE[ptr] = (sig, (), result)
+            if from_ui:
+                if len(_UI_FEATURE_CACHE) >= 128:
+                    _UI_FEATURE_CACHE.clear()
+                _UI_FEATURE_CACHE[ptr] = (ui_epoch, len(nt.nodes), len(nt.links), result)
         return result
 
     surf = mat_out.inputs.get("Surface")
-    if _follow_reroutes(surf, link_maps) is None:
-        result = ShaderExportFeatures()
-        sig = _compute_feature_signature(nt, (), link_maps=link_maps)
-        if sig is not None:
-            if len(_FEATURE_CACHE) >= 128:
-                _FEATURE_CACHE.pop(next(iter(_FEATURE_CACHE)))
-            _FEATURE_CACHE[ptr] = (sig, (), result)
-        return result
+    initial_from_sock = None
+    if solo_preview is not None:
+        # Analyze the backed-up original shader source instead of temporary solo emission wiring.
+        for _b_tree, b_surf, b_src, b_muted in getattr(solo_preview, "backups", ()):
+            try:
+                if b_surf is not None and b_surf.node == mat_out:
+                    if b_src is not None and not b_muted and b_src.node is not None:
+                        initial_from_sock = b_src
+                    break
+            except ReferenceError:
+                continue
+        if initial_from_sock is None:
+            return ShaderExportFeatures()
+    else:
+        initial_from_sock = _follow_reroutes(surf, link_maps)
+        if initial_from_sock is None:
+            result = ShaderExportFeatures()
+            sig = _compute_feature_signature(nt, (), link_maps=link_maps)
+            if sig is not None:
+                if len(_FEATURE_CACHE) >= 128:
+                    _FEATURE_CACHE.pop(next(iter(_FEATURE_CACHE)))
+                _FEATURE_CACHE[ptr] = (sig, (), result)
+                if from_ui:
+                    if len(_UI_FEATURE_CACHE) >= 128:
+                        _UI_FEATURE_CACHE.clear()
+                    _UI_FEATURE_CACHE[ptr] = (ui_epoch, len(nt.nodes), len(nt.links), result)
+            return result
 
     alpha_reasons: list[str] = []
     emission_reasons: list[str] = []
@@ -800,11 +867,23 @@ def analyze_material_export_features(
         sh_in: bpy.types.NodeSocket | None,
         group_stack: tuple[bpy.types.Node, ...],
         depth: int = 0,
+        *,
+        require_linked: bool = False,
+        resolved_sock: bpy.types.NodeSocket | None = None,
     ) -> None:
-        if sh_in is None or depth > 32:
+        if depth > 32:
             return
-        from_sock = _follow_reroutes(sh_in, link_maps)
+        if resolved_sock is not None:
+            from_sock = resolved_sock
+        else:
+            if sh_in is None:
+                if require_linked:
+                    _add_unsupported("Unlinked Mix Shader branch")
+                return
+            from_sock = _follow_reroutes(sh_in, link_maps)
         if from_sock is None or from_sock.node is None:
+            if require_linked:
+                _add_unsupported("Unlinked Mix Shader branch")
             return
         state_key = (from_sock.as_pointer(), tuple(g.as_pointer() for g in group_stack))
         if state_key in visited_shaders:
@@ -812,6 +891,8 @@ def analyze_material_export_features(
         visited_shaders.add(state_key)
 
         node = from_sock.node
+        if node.type in {"BSDF_TRANSPARENT", "EMISSION", "BSDF_PRINCIPLED"} and getattr(node, "mute", False):
+            return
         if node.type == "BSDF_TRANSPARENT":
             _add_alpha(f"Transparent BSDF ({_node_label(node)})")
             return
@@ -869,13 +950,13 @@ def analyze_material_export_features(
             )
             if fv is not None:
                 if fv <= 1e-6:
-                    _walk_shader(node.inputs[1], group_stack, depth + 1)
+                    _walk_shader(node.inputs[1], group_stack, depth + 1, require_linked=True)
                     return
                 if fv >= 1.0 - 1e-6:
-                    _walk_shader(node.inputs[2], group_stack, depth + 1)
+                    _walk_shader(node.inputs[2], group_stack, depth + 1, require_linked=True)
                     return
-            _walk_shader(node.inputs[1], group_stack, depth + 1)
-            _walk_shader(node.inputs[2], group_stack, depth + 1)
+            _walk_shader(node.inputs[1], group_stack, depth + 1, require_linked=True)
+            _walk_shader(node.inputs[2], group_stack, depth + 1, require_linked=True)
             return
 
         if node.type == "ADD_SHADER":
@@ -915,7 +996,7 @@ def analyze_material_export_features(
 
         _add_unsupported(f"{node.type} ({_node_label(node)})")
 
-    _walk_shader(surf, ())
+    _walk_shader(surf, (), resolved_sock=initial_from_sock)
     result = ShaderExportFeatures(
         has_alpha=bool(alpha_reasons),
         alpha_reasons=tuple(alpha_reasons),
@@ -924,11 +1005,16 @@ def analyze_material_export_features(
         unsupported_shaders=tuple(unsupported_shaders),
     )
     g_names = tuple(sorted(visited_groups))
-    sig = _compute_feature_signature(nt, g_names, link_maps=link_maps)
-    if sig is not None:
-        if len(_FEATURE_CACHE) >= 128:
-            _FEATURE_CACHE.pop(next(iter(_FEATURE_CACHE)))
-        _FEATURE_CACHE[ptr] = (sig, g_names, result)
+    if solo_preview is None:
+        sig = _compute_feature_signature(nt, g_names, link_maps=link_maps)
+        if sig is not None:
+            if len(_FEATURE_CACHE) >= 128:
+                _FEATURE_CACHE.pop(next(iter(_FEATURE_CACHE)))
+            _FEATURE_CACHE[ptr] = (sig, g_names, result)
+            if from_ui:
+                if len(_UI_FEATURE_CACHE) >= 128:
+                    _UI_FEATURE_CACHE.clear()
+                _UI_FEATURE_CACHE[ptr] = (ui_epoch, len(nt.nodes), len(nt.links), result)
     return result
 
 
@@ -971,6 +1057,8 @@ def resolve_target_objects_for_detection(context: bpy.types.Context) -> list[bpy
 def analyze_shader_export_features(
     objs: list[bpy.types.Object],
     mat_feat_cache: dict[int, ShaderExportFeatures] | None = None,
+    *,
+    from_ui: bool = False,
 ) -> ShaderExportFeatures:
     """Aggregate detected Alpha, Emission, and unsupported-shader flags across target slots."""
     alpha_reasons: list[str] = []
@@ -983,15 +1071,26 @@ def analyze_shader_export_features(
     for obj in objs:
         if obj is None or obj.type != "MESH":
             continue
-        for slot_idx in range(len(obj.material_slots)):
-            mat = _resolve_source_mat_for_slot(obj, slot_idx)
+        source_mats: list[bpy.types.Material] = []
+        if obj.get("bp_consolidated_baked") and int(obj.get("bp_saved_slot_count", 0)) > 0:
+            saved_cnt = int(obj.get("bp_saved_slot_count", 0))
+            for idx in range(saved_cnt):
+                cand = obj.get(f"bp_saved_proc_slot_{idx}")
+                if isinstance(cand, bpy.types.Material) and cand.name in bpy.data.materials:
+                    source_mats.append(cand)
+        if not source_mats:
+            for slot_idx in range(len(obj.material_slots)):
+                cand = _resolve_source_mat_for_slot(obj, slot_idx)
+                if cand is not None:
+                    source_mats.append(cand)
+        for mat in source_mats:
             if mat is None or mat in seen_mats:
                 continue
             seen_mats.add(mat)
             mptr = mat.as_pointer()
             feat = mat_feat_cache.get(mptr)
             if feat is None:
-                feat = analyze_material_export_features(mat)
+                feat = analyze_material_export_features(mat, from_ui=from_ui)
                 mat_feat_cache[mptr] = feat
             for r in feat.alpha_reasons:
                 if r not in alpha_reasons:

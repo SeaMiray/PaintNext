@@ -159,7 +159,7 @@ _AUX_BAKE_PROP_KEYS: frozenset[str] = frozenset(
     }
 )
 _ALL_LEGACY_BAKE_KEYS: frozenset[str] = _LEGACY_ONLY_BAKE_KEYS | _AUX_BAKE_PROP_KEYS | {"bake_engine_preset"}
-_INMEM_LEGACY_BAKE_KEYS: frozenset[str] = _LEGACY_ONLY_BAKE_KEYS | _AUX_BAKE_PROP_KEYS
+_INMEM_LEGACY_BAKE_KEYS: frozenset[str] = _LEGACY_ONLY_BAKE_KEYS
 
 
 def _has_legacy_bake_settings(self) -> bool:
@@ -378,6 +378,22 @@ def _on_library_item_selected(self, context) -> None:
         bpy.ops.bp.add_node("INVOKE_DEFAULT", node_name=choice, from_library=True)
 
 
+def revalidate_library_enums(props, context) -> None:
+    """Revalidate dynamic library section & item enums without triggering auto-add."""
+    if props is None:
+        return
+    cat_items = get_category_enum_items(props, context)
+    if cat_items:
+        valid_cats = {it[4] for it in cat_items}
+        raw_cat = props.get("library_section")
+        if raw_cat is not None and (not isinstance(raw_cat, int) or raw_cat not in valid_cats):
+            try:
+                props.library_section = cat_items[0][0]
+            except (TypeError, ValueError, RuntimeError):
+                pass
+    _on_library_filter_changed(props, context)
+
+
 def _on_library_filter_changed(self, context) -> None:
     global _SUPPRESS_LIBRARY_AUTO_ADD
     items = get_filtered_library_items(self, context)
@@ -425,6 +441,14 @@ def _on_user_mat_filter_changed(self, context) -> None:
         self.user_mat_active_item = items[0][0]
     except (TypeError, ValueError, RuntimeError):
         pass
+
+
+def revalidate_user_asset_enums(props, context) -> None:
+    """Keep user material & layer preset active enum indices valid after saves, deletes, or folder changes."""
+    if props is None:
+        return
+    _on_user_mat_filter_changed(props, context)
+    _on_user_layer_filter_changed(props, context)
 
 
 _SYNCING_OBJ_ID_PROP = False
@@ -505,13 +529,16 @@ def _layer_preset_items(self, context):
 
 def _on_user_layer_filter_changed(self, context):
     items = _layer_preset_items(self, context)
-    valid = {item[0] for item in items}
+    if not items:
+        return
+    valid_nums = {item[4] for item in items}
+    raw_idx = self.get("user_layer_active_item")
+    if isinstance(raw_idx, int) and raw_idx in valid_nums:
+        return
     try:
-        current = self.user_layer_active_item
-    except (TypeError, ValueError):
-        current = ""
-    if items and current not in valid:
         self.user_layer_active_item = items[0][0]
+    except (TypeError, ValueError, RuntimeError):
+        pass
 
 
 class BPSceneProps(bpy.types.PropertyGroup):

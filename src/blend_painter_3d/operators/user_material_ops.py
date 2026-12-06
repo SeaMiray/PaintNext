@@ -134,7 +134,7 @@ class BP_OT_SaveUserMaterial(Operator):
                 render_thumbnail=True,
                 context=context,
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
             self.report({"ERROR"}, f"Failed to save material: {exc}")
             return {"CANCELLED"}
 
@@ -178,7 +178,11 @@ class BP_OT_LoadUserMaterial(Operator):
             self.report({"WARNING"}, "No saved material selected")
             return {"CANCELLED"}
 
-        loaded = load_user_material(slug, context=context, mode=self.mode)
+        try:
+            loaded = load_user_material(slug, context=context, mode=self.mode)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, f"Could not load saved material file: {exc}")
+            return {"CANCELLED"}
         if loaded is None:
             self.report({"ERROR"}, "Could not load saved material file")
             return {"CANCELLED"}
@@ -255,10 +259,15 @@ class BP_OT_RefreshUserMaterials(Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         invalidate_user_material_cache()
-        from ..core.layer_presets import list_layer_presets
+        from ..core.layer_presets import invalidate_layer_preset_cache, list_layer_presets
 
+        invalidate_layer_preset_cache()
         entries = scan_user_materials(context, force=True)
-        layers = list_layer_presets(context)
+        layers = list_layer_presets(context, force=True)
+        from ..properties import revalidate_user_asset_enums
+
+        for scn in bpy.data.scenes:
+            revalidate_user_asset_enums(getattr(scn, "bp_props", None), context)
         self.report({"INFO"}, f"Found {len(entries)} saved user material(s), {len(layers)} layer preset(s)")
         return {"FINISHED"}
 
@@ -271,7 +280,11 @@ class BP_OT_OpenUserMaterialsFolder(Operator):
     bl_options = {"INTERNAL"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        folder = get_user_materials_dir(context, create=True)
+        try:
+            folder = get_user_materials_dir(context, create=True)
+        except OSError as exc:
+            self.report({"ERROR"}, f"Could not open user materials folder: {exc}")
+            return {"CANCELLED"}
         if bpy.app.background:
             self.report({"INFO"}, str(folder))
             return {"FINISHED"}
@@ -279,7 +292,11 @@ class BP_OT_OpenUserMaterialsFolder(Operator):
             bpy.ops.wm.path_open(filepath=str(folder))
         except RuntimeError:
             if hasattr(os, "startfile"):
-                os.startfile(str(folder))
+                try:
+                    os.startfile(str(folder))
+                except OSError as exc:
+                    self.report({"ERROR"}, f"Could not open folder: {exc}")
+                    return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -337,14 +354,14 @@ class BP_OT_SaveLayerPreset(Operator):
         from ..core.context_utils import get_edit_node_tree
         from ..core.layer_presets import is_preset_source
 
-        tree = get_edit_node_tree(context)
+        tree = get_edit_node_tree(context, allow_linked=True)
         return tree is not None and is_preset_source(tree.nodes.active)
 
     def invoke(self, context, _event):
         from ..core.context_utils import get_edit_node_tree
 
         if not self.preset_name:
-            node = get_edit_node_tree(context).nodes.active
+            node = get_edit_node_tree(context, allow_linked=True).nodes.active
             self.preset_name = node.label or node.name
         if bpy.app.background:
             return self.execute(context)
@@ -355,12 +372,17 @@ class BP_OT_SaveLayerPreset(Operator):
 
         try:
             entry = save_layer_preset(context, self.preset_name)
-        except (RuntimeError, OSError, ValueError) as exc:
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             self.report({"ERROR"}, f"Could not save layer preset: {exc}")
             return {"CANCELLED"}
         props = get_scene_props(context)
         if props is not None:
-            props.user_layer_active_item = entry.slug
+            if props.user_layer_search:
+                props.user_layer_search = ""
+            try:
+                props.user_layer_active_item = entry.slug
+            except (TypeError, ValueError, RuntimeError):
+                pass
         self.report({"INFO"}, f"Saved layer preset '{entry.name}'")
         return {"FINISHED"}
 
@@ -385,12 +407,18 @@ class BP_OT_LoadLayerPreset(Operator):
 
         props = get_scene_props(context)
         item_id = self.item_id or (props.user_layer_active_item if props is not None else "")
+        if not item_id or item_id == "__NONE__":
+            self.report({"WARNING"}, "No layer preset selected")
+            return {"CANCELLED"}
         try:
             node = load_layer_preset(context, item_id, unpack=self.unpack)
         except (RuntimeError, OSError, ValueError) as exc:
             self.report({"ERROR"}, f"Could not load layer preset: {exc}")
             return {"CANCELLED"}
-        return {"FINISHED"} if node is not None else {"CANCELLED"}
+        if node is None:
+            self.report({"WARNING"}, "Select a material node tree to insert a layer preset")
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
 
 class BP_OT_DeleteLayerPreset(Operator):
@@ -402,12 +430,40 @@ class BP_OT_DeleteLayerPreset(Operator):
 
     item_id: StringProperty(default="", options={"SKIP_SAVE"})
 
+    def invoke(self, context, event):
+        wm = getattr(context, "window_manager", None)
+        if bpy.app.background or wm is None:
+            return self.execute(context)
+        from ..core.layer_presets import list_layer_presets
+
+        props = get_scene_props(context)
+        item_id = self.item_id or (props.user_layer_active_item if props is not None else "")
+        entry = next((p for p in list_layer_presets(context) if p.slug == item_id), None)
+        label = entry.name if entry is not None else (item_id or "selected layer preset")
+        confirm_kw = {
+            "title": "Delete Layer Preset",
+            "message": f"Permanently delete layer preset '{label}' from disk?",
+            "confirm_text": "Delete",
+            "icon": "ERROR",
+        }
+        try:
+            return wm.invoke_confirm(self, event, **confirm_kw)
+        except TypeError:
+            return wm.invoke_confirm(self, event)
+
     def execute(self, context):
-        from ..core.layer_presets import delete_layer_preset
+        from ..core.layer_presets import delete_layer_preset, get_layer_preset_items
 
         props = get_scene_props(context)
         item_id = self.item_id or (props.user_layer_active_item if props is not None else "")
         if not item_id or item_id == "__NONE__" or not delete_layer_preset(context, item_id):
             return {"CANCELLED"}
+        if props is not None:
+            items = get_layer_preset_items(props, context)
+            if items:
+                try:
+                    props.user_layer_active_item = items[0][0]
+                except (TypeError, ValueError, RuntimeError):
+                    pass
         self.report({"INFO"}, "Deleted layer preset")
         return {"FINISHED"}

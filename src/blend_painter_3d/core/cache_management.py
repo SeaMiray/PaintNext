@@ -231,7 +231,8 @@ def upstream_signature(wrapper, chain=()):
 def uv_signature(obj):
     if obj is None or obj.type != "MESH":
         return ""
-    uv = obj.data.uv_layers.active
+    uv_layers = obj.data.uv_layers
+    uv = next((layer for layer in uv_layers if layer.active_render), uv_layers.active)
     if uv is None:
         return "NO_ACTIVE_UV"
     coords = np.empty(len(uv.uv) * 2, dtype=np.float32)
@@ -355,12 +356,17 @@ def live_cache_evaluation(objects, enabled=True):
 
 
 def _discard_cache_tree(tree):
-    if tree is None or tree.users:
+    from .context_utils import count_real_node_group_users
+
+    if tree is None or tree.name not in bpy.data.node_groups:
+        return
+    if count_real_node_group_users(tree) > 0:
         return
     images = {node.image for node in tree.nodes if node.type == "TEX_IMAGE" and node.image}
-    bpy.data.node_groups.remove(tree)
+    tree.use_fake_user = False
+    bpy.data.node_groups.remove(tree, do_unlink=True)
     for image in images:
-        if image.users == 0:
+        if image.name in bpy.data.images and image.users == 0:
             bpy.data.images.remove(image)
 
 
@@ -368,8 +374,10 @@ def _refresh_cache(context, tree, chain, wrapper, operator):
     from .baker import _copy_node_settings, cache_selected_node, is_smart_cache_node
     from .context_utils import count_real_node_group_users
 
-    if count_real_node_group_users(wrapper.node_tree) > 1:
-        wrapper.node_tree = wrapper.node_tree.copy()
+    if count_real_node_group_users(wrapper.node_tree) > 1 or wrapper.node_tree.library is not None:
+        cloned = wrapper.node_tree.copy()
+        cloned.use_fake_user = False
+        wrapper.node_tree = cloned
     parked = parked_node(wrapper)
     nt = wrapper.node_tree
     source = nt.nodes.get("BP_Cache_Source")
@@ -431,6 +439,8 @@ def _refresh_cache(context, tree, chain, wrapper, operator):
         if len(source.outputs) != len(fresh_nt.nodes["BP_Cache_Source"].outputs):
             return False
         gout = bake_presets._find_active_group_output(nt)
+        if gout is None:
+            return False
         source.node_tree = fresh
         for socket, output in zip(gout.inputs, source.outputs):
             for link in list(socket.links):
@@ -444,14 +454,30 @@ def _refresh_cache(context, tree, chain, wrapper, operator):
     finally:
         if baked_wrapper is not None and is_smart_cache_node(baked_wrapper):
             fresh_wrapper_tree = baked_wrapper.node_tree
-            fresh_inner = fresh_wrapper_tree.nodes["BP_Cache_Source"].node_tree
-            tree.nodes.remove(baked_wrapper)
-            bpy.data.node_groups.remove(fresh_wrapper_tree)
+            fresh_src = fresh_wrapper_tree.nodes.get("BP_Cache_Source") if fresh_wrapper_tree is not None else None
+            fresh_inner = fresh_src.node_tree if fresh_src is not None else None
+            try:
+                tree.nodes.remove(baked_wrapper)
+            except (ReferenceError, RuntimeError):
+                pass
+            if (
+                fresh_wrapper_tree is not None
+                and fresh_wrapper_tree.name in bpy.data.node_groups
+                and count_real_node_group_users(fresh_wrapper_tree) == 0
+            ):
+                fresh_wrapper_tree.use_fake_user = False
+                bpy.data.node_groups.remove(fresh_wrapper_tree, do_unlink=True)
             _discard_cache_tree(fresh_inner)
         else:
-            tree.nodes.remove(sample)
+            try:
+                tree.nodes.remove(sample)
+            except (ReferenceError, RuntimeError):
+                pass
         for sink in sinks:
-            tree.nodes.remove(sink)
+            try:
+                tree.nodes.remove(sink)
+            except (ReferenceError, RuntimeError):
+                pass
         tree.nodes.active = active
         for node in tree.nodes:
             node.select = node in selected

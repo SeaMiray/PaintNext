@@ -46,12 +46,19 @@ def _blender_version(exe: Path) -> tuple[int, int] | None:
     return None
 
 
+def _dir_version_key(path: Path) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", path.name)]
+    return tuple(nums) if nums else (0,)
+
+
 def _find_blender_exe(min_version: tuple[int, int] = (5, 3)) -> Path | None:
     env_val = os.environ.get("BLENDER_EXE", "").strip()
     if env_val:
         p = Path(env_val)
         if p.is_file():
-            return p
+            ver = _blender_version(p)
+            if ver is not None and ver >= min_version:
+                return p
 
     candidates: list[Path] = []
     which_val = shutil.which("blender")
@@ -65,7 +72,7 @@ def _find_blender_exe(min_version: tuple[int, int] = (5, 3)) -> Path | None:
                 continue
             bf_root = Path(base) / "Blender Foundation"
             if bf_root.is_dir():
-                for child in sorted(bf_root.glob("Blender*"), reverse=True):
+                for child in sorted(bf_root.glob("Blender*"), key=_dir_version_key, reverse=True):
                     candidates.append(child / "blender.exe")
             candidates.append(Path(base) / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe")
     elif sys.platform == "darwin":

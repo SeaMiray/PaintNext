@@ -146,10 +146,22 @@ def procedural_slot_views(objects):
 
 
 def add_gltf_occlusion(tree, source):
+    def _is_valid_gltf_settings(group) -> bool:
+        return (
+            group is not None
+            and getattr(group, "bl_idname", "") == "ShaderNodeTree"
+            and any(
+                item.item_type == "SOCKET" and item.name == "Occlusion" and item.in_out == "INPUT"
+                for item in group.interface.items_tree
+            )
+        )
+
     settings = bpy.data.node_groups.get("glTF Settings")
-    if settings is not None and not any(item.item_type == "SOCKET" and item.name == "Occlusion"
-                                        and item.in_out == "INPUT" for item in settings.interface.items_tree):
-        settings = None
+    if not _is_valid_gltf_settings(settings):
+        settings = next(
+            (ng for ng in bpy.data.node_groups if ng.name.startswith("glTF Settings") and _is_valid_gltf_settings(ng)),
+            None,
+        )
     if settings is None:
         settings = bpy.data.node_groups.new("glTF Settings", "ShaderNodeTree")
         settings.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
@@ -188,7 +200,9 @@ def exporter_normal_image(source, filepath, *, udim_count=1):
                     number = tile.number
                     if not 1001 <= number < 1001 + udim_count:
                         continue
-                    tile_name = filename.replace("<UDIM>", str(number)).replace(".1001.", f".{number}.")
+                    from .baker import _replace_udim_tile_number
+
+                    tile_name = _replace_udim_tile_number(filename, number)
                     tile_path = Path(filepath).with_name(tile_name)
                     if not tile_path.is_file():
                         continue

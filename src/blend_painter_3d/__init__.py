@@ -124,10 +124,14 @@ def register() -> None:
 
 def unregister() -> None:
     from .core.decal_placer import cancel_active_placements
+    from .operators.bevel_ops import cancel_active_bevel_repairs
+    from .operators.mask_ops import cancel_active_id_pickers
 
     cancel_active_bakes()
     set_bake_handlers(False)
     cancel_active_placements()
+    cancel_active_bevel_repairs()
+    cancel_active_id_pickers()
     unregister_legacy_bake_handlers()
     unregister_stats_handlers()
     unregister_bake_preset_handlers()
@@ -143,7 +147,7 @@ def unregister() -> None:
         except ValueError:
             pass
 
-    AddonKeymaps.unregister_keymaps()
+    AddonKeymaps.unregister_keymaps(clear_definitions=True)
 
     if hasattr(bpy.types.Object, "bp_obj_props"):
         del bpy.types.Object.bp_obj_props
@@ -156,6 +160,15 @@ def unregister() -> None:
     clear_all_previews()
     invalidate_shader_stats_cache()
     invalidate_bake_preset_cache()
+    from .core.baker import invalidate_resolution_cache
+    from .core.curvature import invalidate_curvature_cache
+    from .core.layer_presets import invalidate_layer_preset_cache
+    from .core.udim_atlas import reset_content_cache
+
+    invalidate_resolution_cache()
+    invalidate_curvature_cache()
+    invalidate_layer_preset_cache()
+    reset_content_cache()
 
 
 if __name__ == "__main__":

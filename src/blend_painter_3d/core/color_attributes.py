@@ -28,7 +28,7 @@ _CURRENT_VER = 3
 _ALPHA_EPS = 1e-6
 _SYNCING_COLOR_MASKS = False
 _COLOR_MASK_HANDLER_NAMES = (
-    "depsgraph_update_pre",
+    "depsgraph_update_post",
     "frame_change_post",
     "render_pre",
     "save_pre",
@@ -38,6 +38,9 @@ _COLOR_MASK_HANDLER_NAMES = (
 )
 _SYNC_JSON_CACHE: dict[tuple[int, str], tuple[str, dict[str, float]]] = {}
 _SYNC_JSON_CACHE_MAX = 4096
+_TRACKED_TREES_VALID = False
+_TRACKED_TREES: list[bpy.types.NodeTree] = []
+_TRACKED_GROUP_PTRS: set[int] = set()
 
 
 def _quantize_rgba(color) -> tuple[int, int, int, int]:
@@ -585,42 +588,98 @@ def sync_color_mask_node(node: bpy.types.Node) -> bool:
 
 @persistent
 def _on_color_mask_state_reset(_dummy=None) -> None:
-    """Clear Color Mask JSON parse cache across file loads and undo/redo transitions."""
+    """Clear Color Mask JSON parse cache & tracked tree index across file loads and undo/redo transitions."""
+    global _TRACKED_TREES_VALID
     _SYNC_JSON_CACHE.clear()
+    _TRACKED_TREES.clear()
+    _TRACKED_GROUP_PTRS.clear()
+    _TRACKED_TREES_VALID = False
+
+
+def _invalidate_color_mask_tree_index() -> None:
+    global _TRACKED_TREES_VALID
+    _TRACKED_TREES_VALID = False
+
+
+def _rebuild_tracked_color_mask_trees(mask_groups: list[bpy.types.NodeTree]) -> list[bpy.types.NodeTree]:
+    global _TRACKED_TREES_VALID
+    user_map = bpy.data.user_map(subset=mask_groups)
+    trees: list[bpy.types.NodeTree] = []
+    seen_tree_ptrs: set[int] = set()
+    for ng in mask_groups:
+        for user in user_map.get(ng, ()):
+            candidate_tree = None
+            if isinstance(user, bpy.types.Material):
+                candidate_tree = user.node_tree
+            elif isinstance(user, bpy.types.NodeTree) and user.type == "SHADER":
+                candidate_tree = user
+            if candidate_tree is not None:
+                ptr = candidate_tree.as_pointer()
+                if ptr not in seen_tree_ptrs:
+                    seen_tree_ptrs.add(ptr)
+                    trees.append(candidate_tree)
+    _TRACKED_TREES[:] = trees
+    _TRACKED_GROUP_PTRS.clear()
+    _TRACKED_GROUP_PTRS.update(ng.as_pointer() for ng in mask_groups)
+    _TRACKED_TREES_VALID = True
+    return trees
 
 
 @persistent
-def sync_color_mask_alphas(_scene=None, _depsgraph=None) -> None:
-    """Keep Color {i} picker Alpha and Alpha {i} sockets synchronized across all shader trees."""
-    global _SYNCING_COLOR_MASKS
+def sync_color_mask_alphas(_scene=None, depsgraph=None) -> None:
+    """Keep Color {i} picker Alpha and Alpha {i} sockets synchronized across shader trees."""
+    global _SYNCING_COLOR_MASKS, _TRACKED_TREES_VALID
     if _SYNCING_COLOR_MASKS:
         return
+    if depsgraph is not None:
+        # Early-exit in O(1) on transform/viewport/mesh updates unrelated to shader trees.
+        if not (depsgraph.id_type_updated("MATERIAL") or depsgraph.id_type_updated("NODETREE")):
+            return
+
     mask_groups = [ng for ng in bpy.data.node_groups if ng.get("bp_is_color_mask") is True]
     if not mask_groups:
+        _TRACKED_TREES.clear()
+        _TRACKED_GROUP_PTRS.clear()
+        _TRACKED_TREES_VALID = True
         return
 
+    cur_group_ptrs = {ng.as_pointer() for ng in mask_groups}
     _SYNCING_COLOR_MASKS = True
     try:
         for ng in mask_groups:
             _sync_color_mask_interface(ng)
 
-        user_map = bpy.data.user_map(subset=mask_groups)
-        trees: list[bpy.types.NodeTree] = []
-        seen_tree_ptrs: set[int] = set()
-        for ng in mask_groups:
-            for user in user_map.get(ng, ()):
-                candidate_tree = None
-                if isinstance(user, bpy.types.Material):
-                    candidate_tree = user.node_tree
-                elif isinstance(user, bpy.types.NodeTree) and user.type == "SHADER":
-                    candidate_tree = user
-                if candidate_tree is not None:
-                    ptr = candidate_tree.as_pointer()
-                    if ptr not in seen_tree_ptrs:
-                        seen_tree_ptrs.add(ptr)
-                        trees.append(candidate_tree)
+        trees_to_sync: list[bpy.types.NodeTree] = []
+        if depsgraph is not None and _TRACKED_TREES_VALID and cur_group_ptrs == _TRACKED_GROUP_PTRS:
+            # Restrict sync strictly to updated Material / ShaderNodeTree IDs (no full-DB user_map scan).
+            seen_ptrs: set[int] = set()
+            for upd in depsgraph.updates:
+                uid = getattr(upd, "id", None)
+                orig = getattr(uid, "original", uid)
+                cand = None
+                if isinstance(orig, bpy.types.Material):
+                    cand = orig.node_tree
+                elif isinstance(orig, bpy.types.NodeTree) and orig.type == "SHADER":
+                    cand = orig
+                if cand is not None:
+                    cptr = cand.as_pointer()
+                    if cptr not in seen_ptrs:
+                        seen_ptrs.add(cptr)
+                        trees_to_sync.append(cand)
+                        if not any(t == cand for t in _TRACKED_TREES if _is_valid_tree(t)):
+                            _TRACKED_TREES.append(cand)
+        elif _scene is not None and depsgraph is None and _TRACKED_TREES_VALID and cur_group_ptrs == _TRACKED_GROUP_PTRS:
+            # frame_change_post: reuse tracked consumer trees without scanning bpy.data.user_map.
+            live_trees: list[bpy.types.NodeTree] = []
+            for t in _TRACKED_TREES:
+                if _is_valid_tree(t):
+                    live_trees.append(t)
+            _TRACKED_TREES[:] = live_trees
+            trees_to_sync = live_trees
+        else:
+            trees_to_sync = _rebuild_tracked_color_mask_trees(mask_groups)
 
-        for tree in trees:
+        for tree in trees_to_sync:
             tree_changed = False
             for node in tree.nodes:
                 if _is_bp_color_mask_node(node) and sync_color_mask_node(node):
@@ -629,6 +688,14 @@ def sync_color_mask_alphas(_scene=None, _depsgraph=None) -> None:
                 tree.update_tag()
     finally:
         _SYNCING_COLOR_MASKS = False
+
+
+def _is_valid_tree(tree: bpy.types.NodeTree) -> bool:
+    try:
+        _ = tree.name
+        return True
+    except ReferenceError:
+        return False
 
 
 def register_color_mask_handlers() -> None:
@@ -645,14 +712,18 @@ def register_color_mask_handlers() -> None:
 
 def unregister_color_mask_handlers() -> None:
     """Unregister Color Mask Reader synchronization handlers cleanly."""
+    global _TRACKED_TREES_VALID
     _SYNC_JSON_CACHE.clear()
+    _TRACKED_TREES.clear()
+    _TRACKED_GROUP_PTRS.clear()
+    _TRACKED_TREES_VALID = False
     for reset_h_name in ("load_pre", "load_post", "undo_post", "redo_post"):
         h_list = getattr(bpy.app.handlers, reset_h_name, None)
         if h_list is None:
             continue
         while _on_color_mask_state_reset in h_list:
             h_list.remove(_on_color_mask_state_reset)
-    for h_name in _COLOR_MASK_HANDLER_NAMES:
+    for h_name in (*_COLOR_MASK_HANDLER_NAMES, "depsgraph_update_pre"):
         h_list = getattr(bpy.app.handlers, h_name, None)
         if h_list is None:
             continue
@@ -772,7 +843,7 @@ def build_or_update_color_mask(context: bpy.types.Context, update_existing: bool
             register_color_mask_handlers()
             return True
 
-        if ng.users > 1:
+        if ng.users > 1 or ng.library is not None:
             ng = ng.copy()
             target_node.node_tree = ng
             iface_items = list(ng.interface.items_tree)
@@ -885,6 +956,7 @@ def build_or_update_color_mask(context: bpy.types.Context, update_existing: bool
                 node_synced[suffix] = live_a
         _save_synced_alphas(ng, _get_interface_alpha_defaults(ng), _IFACE_SYNC_PROP_KEY)
         _save_synced_alphas(target_node, node_synced)
+        _invalidate_color_mask_tree_index()
         register_color_mask_handlers()
         return True
 
@@ -915,5 +987,6 @@ def build_or_update_color_mask(context: bpy.types.Context, update_existing: bool
     gnode.location = get_node_editor_center(context, gnode)
     gnode.select = True
     tree.nodes.active = gnode
+    _invalidate_color_mask_tree_index()
     register_color_mask_handlers()
     return True

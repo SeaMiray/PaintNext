@@ -55,23 +55,53 @@ def get_active_material(context: bpy.types.Context | None = None) -> bpy.types.M
     return None
 
 
-def ensure_material_node_tree(mat: bpy.types.Material | None) -> bpy.types.ShaderNodeTree | None:
+def is_id_editable(datablock) -> bool:
+    """Return True if `datablock` is local or an editable library override (not read-only linked)."""
+    if datablock is None:
+        return False
+    is_ed = getattr(datablock, "is_editable", None)
+    if is_ed is not None:
+        return bool(is_ed)
+    return getattr(datablock, "library", None) is None
+
+
+def ensure_material_node_tree(
+    mat: bpy.types.Material | None,
+    *,
+    allow_linked: bool = False,
+) -> bpy.types.ShaderNodeTree | None:
     """Return material's ShaderNodeTree without triggering Blender 5.x use_nodes deprecation."""
     if mat is None:
+        return None
+    if not allow_linked and not is_id_editable(mat):
         return None
     return mat.node_tree
 
 
-def get_edit_node_tree(context: bpy.types.Context | None = None) -> bpy.types.ShaderNodeTree | None:
-    """Return active edited node tree in Node Editor, falling back to active material."""
+def get_edit_node_tree(
+    context: bpy.types.Context | None = None,
+    *,
+    allow_linked: bool = False,
+) -> bpy.types.ShaderNodeTree | None:
+    """Return active edited ShaderNodeTree in Node Editor, falling back to active material."""
     ctx = context or bpy.context
     space = getattr(ctx, "space_data", None)
-    if space is not None and getattr(space, "type", "") == "NODE_EDITOR":
+    if (
+        space is not None
+        and getattr(space, "type", "") == "NODE_EDITOR"
+        and getattr(space, "tree_type", "") == "ShaderNodeTree"
+    ):
         edit_tree = getattr(space, "edit_tree", None)
-        if edit_tree is not None:
+        if edit_tree is not None and getattr(edit_tree, "bl_idname", "") == "ShaderNodeTree":
+            if not allow_linked:
+                if not is_id_editable(edit_tree):
+                    return None
+                space_id = getattr(space, "id", None)
+                if space_id is not None and not is_id_editable(space_id):
+                    return None
             return edit_tree
     mat = get_active_material(ctx)
-    return ensure_material_node_tree(mat)
+    return ensure_material_node_tree(mat, allow_linked=allow_linked)
 
 
 def get_node_by_type(nodes: bpy.types.Nodes, node_type: str) -> bpy.types.Node | None:
@@ -167,9 +197,9 @@ def link_sockets(
 def set_active_object(obj: bpy.types.Object | None, solo: bool = False) -> bpy.types.Object | None:
     """Safely select and activate an object in the active view layer."""
     if solo:
-        for o in bpy.context.selected_objects:
+        for o in list(bpy.context.selected_objects):
             o.select_set(False)
-    if obj is not None:
+    if obj is not None and obj.name in bpy.context.view_layer.objects:
         obj.hide_set(False)
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
@@ -230,15 +260,17 @@ def list_mesh_mask_attributes(obj: bpy.types.Object | None) -> list[tuple[str, s
 
 
 def build_real_node_group_user_counts() -> dict[int, int]:
-    """Count real ShaderNodeGroup references per NodeTree pointer across all materials and node groups."""
+    """Count real ShaderNodeGroup references per NodeTree pointer across materials, worlds, lights, and node groups."""
     counts: dict[int, int] = {}
-    for mat in bpy.data.materials:
-        if mat is None or mat.node_tree is None:
-            continue
-        for n in mat.node_tree.nodes:
-            if n.type == "GROUP" and n.node_tree is not None:
-                ptr = n.node_tree.as_pointer()
-                counts[ptr] = counts.get(ptr, 0) + 1
+    for collection in (bpy.data.materials, bpy.data.worlds, bpy.data.lights):
+        for datablock in collection:
+            tree = getattr(datablock, "node_tree", None) if datablock is not None else None
+            if tree is None:
+                continue
+            for n in tree.nodes:
+                if n.type == "GROUP" and n.node_tree is not None:
+                    ptr = n.node_tree.as_pointer()
+                    counts[ptr] = counts.get(ptr, 0) + 1
     for grp in bpy.data.node_groups:
         if grp is None:
             continue
@@ -252,7 +284,7 @@ def build_real_node_group_user_counts() -> dict[int, int]:
 
 
 def count_real_node_group_users(ng: bpy.types.NodeTree | None) -> int:
-    """Count actual ShaderNodeGroup references across materials and node groups (ignoring fake users)."""
+    """Count actual ShaderNodeGroup references across materials, worlds, lights, and node groups (ignoring fake users)."""
     if ng is None:
         return 0
     umap = bpy.data.user_map(subset=[ng]).get(ng)
@@ -262,7 +294,7 @@ def count_real_node_group_users(ng: bpy.types.NodeTree | None) -> int:
     seen_trees: set[int] = {ng.as_pointer()}
     for user in umap:
         tree: bpy.types.NodeTree | None = None
-        if isinstance(user, bpy.types.Material):
+        if isinstance(user, (bpy.types.Material, bpy.types.World, bpy.types.Light)):
             tree = user.node_tree
         elif isinstance(user, bpy.types.NodeTree):
             tree = user

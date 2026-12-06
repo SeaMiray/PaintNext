@@ -69,12 +69,12 @@ class BP_OT_AddNode(Operator):
             created = node_builders.build_smart_layers(tree, count=2, target_node=previous_node)
         elif choice == "SMART_3_LAYERS":
             created = node_builders.build_smart_layers(tree, count=3, target_node=previous_node)
-        elif choice.startswith("BP_"):
+        elif self.preset_type and choice.startswith("BP_"):
             created = node_builders.instantiate_core_node(tree, choice)
         else:
             try:
                 created = append_node_group(choice, tree)
-            except (FileNotFoundError, KeyError, RuntimeError) as exc:
+            except (FileNotFoundError, KeyError, RuntimeError, ValueError) as exc:
                 self.report({"WARNING"}, str(exc))
                 return {"CANCELLED"}
 
@@ -273,11 +273,13 @@ class BP_OT_ImageExtractor(Operator):
         img = img_node.image
         loc = tuple(img_node.location)
         vec_in = img_node.inputs.get("Vector")
-        vec_from = vec_in.links[0].from_socket if (vec_in is not None and vec_in.is_linked) else None
+        vec_link = vec_in.links[0] if (vec_in is not None and vec_in.is_linked) else None
+        vec_from = vec_link.from_socket if vec_link is not None else None
+        vec_muted = bool(vec_link.is_muted) if vec_link is not None else False
         col_out = img_node.outputs.get("Color")
         alpha_out = img_node.outputs.get("Alpha")
-        color_targets = [lk.to_socket for lk in col_out.links] if col_out is not None else []
-        alpha_targets = [lk.to_socket for lk in alpha_out.links] if alpha_out is not None else []
+        color_targets = [(lk.to_socket, bool(lk.is_muted)) for lk in col_out.links] if col_out is not None else []
+        alpha_targets = [(lk.to_socket, bool(lk.is_muted)) for lk in alpha_out.links] if alpha_out is not None else []
 
         try:
             group_node = append_node_group("Image Data Extractor", tree, single_user=True, location=loc)
@@ -342,14 +344,14 @@ class BP_OT_ImageExtractor(Operator):
             return {"CANCELLED"}
 
         if vec_from is not None and "Vector" in group_node.inputs:
-            tree.links.new(vec_from, group_node.inputs["Vector"])
+            tree.links.new(vec_from, group_node.inputs["Vector"]).is_muted = vec_muted
 
-        for tgt in color_targets:
+        for tgt, was_muted in color_targets:
             if "Color" in group_node.outputs:
-                tree.links.new(group_node.outputs["Color"], tgt)
-        for tgt in alpha_targets:
+                tree.links.new(group_node.outputs["Color"], tgt).is_muted = was_muted
+        for tgt, was_muted in alpha_targets:
             if "Alpha" in group_node.outputs:
-                tree.links.new(group_node.outputs["Alpha"], tgt)
+                tree.links.new(group_node.outputs["Alpha"], tgt).is_muted = was_muted
 
         if target_node is not None:
             if target_node.type == "BSDF_PRINCIPLED":
@@ -376,7 +378,7 @@ class BP_OT_SampleEditor(Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         mat = get_active_material(context)
         props = get_scene_props(context)
-        if mat is None or mat.node_tree is None or props is None:
+        if mat is None or mat.library is not None or mat.node_tree is None or props is None:
             return {"CANCELLED"}
 
         target_samples = props.nb_samples
@@ -385,7 +387,7 @@ class BP_OT_SampleEditor(Operator):
 
         def _walk(nt: bpy.types.NodeTree) -> None:
             nonlocal updated
-            if nt in visited:
+            if nt in visited or nt.library is not None:
                 return
             visited.add(nt)
             for node in nt.nodes:

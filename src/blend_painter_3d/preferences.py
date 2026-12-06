@@ -13,14 +13,35 @@ from .core.previews import icon_kw
 from .core.user_materials import invalidate_user_material_cache
 
 
-def _on_user_mat_dir_changed(_self, _context) -> None:
+def _revalidate_all_scene_library_enums(context) -> None:
+    from .properties import revalidate_library_enums
+
+    for scn in bpy.data.scenes:
+        props = getattr(scn, "bp_props", None)
+        if props is not None:
+            revalidate_library_enums(props, context)
+
+
+def _on_user_mat_dir_changed(_self, context) -> None:
+    from .core.layer_presets import invalidate_layer_preset_cache
+    from .properties import revalidate_user_asset_enums
+
     invalidate_user_material_cache()
+    invalidate_layer_preset_cache()
+    _revalidate_all_scene_library_enums(context)
+    for scn in bpy.data.scenes:
+        revalidate_user_asset_enums(getattr(scn, "bp_props", None), context)
 
 
-def _on_node_library_dir_changed(_self, _context) -> None:
+def _on_node_library_dir_changed(_self, context) -> None:
     from .core.previews import invalidate_library_cache
 
     invalidate_library_cache()
+    _revalidate_all_scene_library_enums(context)
+
+
+def _on_category_visibility_changed(_self, context) -> None:
+    _revalidate_all_scene_library_enums(context)
 
 
 class AddonKeymaps:
@@ -84,13 +105,15 @@ class AddonKeymaps:
             cls._registered.append((km, kmi))
 
     @classmethod
-    def unregister_keymaps(cls) -> None:
+    def unregister_keymaps(cls, *, clear_definitions: bool = False) -> None:
         for km, kmi in cls._registered:
             try:
                 km.keymap_items.remove(kmi)
             except (ReferenceError, RuntimeError, ValueError):
                 pass
         cls._registered.clear()
+        if clear_definitions:
+            cls._definitions.clear()
 
     @classmethod
     def draw_keymap_items(cls, context: bpy.types.Context, layout: bpy.types.UILayout) -> None:
@@ -221,21 +244,21 @@ class BPAddonPreferences(bpy.types.AddonPreferences):
     )
 
     # --- Category visibility toggles (Space/Environment/City/Screen hidden by default) ---
-    cat_grunges: BoolProperty(name="Grunges", default=True)
-    cat_imperfections: BoolProperty(name="Imperfections", default=True)
-    cat_normals: BoolProperty(name="Normals", default=True)
-    cat_metal: BoolProperty(name="Metal", default=True)
-    cat_fabric: BoolProperty(name="Fabric", default=True)
-    cat_wood: BoolProperty(name="Wood", default=True)
-    cat_patterns: BoolProperty(name="Patterns", default=True)
-    cat_manmade: BoolProperty(name="Man Made", default=True)
-    cat_liquid: BoolProperty(name="Liquid", default=True)
-    cat_decals: BoolProperty(name="Decals", default=True)
-    cat_shaders: BoolProperty(name="Shaders", default=True)
-    cat_environment: BoolProperty(name="Environment", default=False)
-    cat_space: BoolProperty(name="Space", default=False)
-    cat_city: BoolProperty(name="City", default=False)
-    cat_screen: BoolProperty(name="Screen", default=False)
+    cat_grunges: BoolProperty(name="Grunges", default=True, update=_on_category_visibility_changed)
+    cat_imperfections: BoolProperty(name="Imperfections", default=True, update=_on_category_visibility_changed)
+    cat_normals: BoolProperty(name="Normals", default=True, update=_on_category_visibility_changed)
+    cat_metal: BoolProperty(name="Metal", default=True, update=_on_category_visibility_changed)
+    cat_fabric: BoolProperty(name="Fabric", default=True, update=_on_category_visibility_changed)
+    cat_wood: BoolProperty(name="Wood", default=True, update=_on_category_visibility_changed)
+    cat_patterns: BoolProperty(name="Patterns", default=True, update=_on_category_visibility_changed)
+    cat_manmade: BoolProperty(name="Man Made", default=True, update=_on_category_visibility_changed)
+    cat_liquid: BoolProperty(name="Liquid", default=True, update=_on_category_visibility_changed)
+    cat_decals: BoolProperty(name="Decals", default=True, update=_on_category_visibility_changed)
+    cat_shaders: BoolProperty(name="Shaders", default=True, update=_on_category_visibility_changed)
+    cat_environment: BoolProperty(name="Environment", default=False, update=_on_category_visibility_changed)
+    cat_space: BoolProperty(name="Space", default=False, update=_on_category_visibility_changed)
+    cat_city: BoolProperty(name="City", default=False, update=_on_category_visibility_changed)
+    cat_screen: BoolProperty(name="Screen", default=False, update=_on_category_visibility_changed)
 
     # --- Preview & DLSS defaults ---
     dlss_default_quality: EnumProperty(

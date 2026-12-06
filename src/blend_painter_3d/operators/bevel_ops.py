@@ -19,6 +19,18 @@ from ..core.bevel_repair import (
 )
 
 
+_ACTIVE_BEVEL_OPS: set[BP_OT_RepairBevel] = set()
+
+
+def cancel_active_bevel_repairs() -> None:
+    """Abort any active interactive Repair Bevel modal sessions cleanly (e.g. on addon unregister)."""
+    for op in tuple(_ACTIVE_BEVEL_OPS):
+        try:
+            op.cancel(bpy.context)
+        except (ReferenceError, RuntimeError):
+            _ACTIVE_BEVEL_OPS.discard(op)
+
+
 def _draw_hud_callback(op_self: BP_OT_RepairBevel, context: bpy.types.Context) -> None:
     """Render a compact viewport HUD during interactive Repair Bevel modal adjustments."""
     if getattr(context, "area", None) != getattr(op_self, "_area", None):
@@ -165,6 +177,7 @@ class BP_OT_RepairBevel(Operator):
         return obj is not None and obj.type == "MESH" and obj.mode == "EDIT"
 
     def _cleanup_modal(self, context: bpy.types.Context) -> None:
+        _ACTIVE_BEVEL_OPS.discard(self)
         if self._draw_handler is not None:
             try:
                 bpy.types.SpaceView3D.draw_handler_remove(self._draw_handler, "WINDOW")
@@ -249,6 +262,7 @@ class BP_OT_RepairBevel(Operator):
         self._draw_handler = bpy.types.SpaceView3D.draw_handler_add(
             _draw_hud_callback, (self, context), "WINDOW", "POST_PIXEL"
         )
+        _ACTIVE_BEVEL_OPS.add(self)
         self._update_header(context)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import bpy
 
-from .context_utils import get_addon_preferences
+from .context_utils import count_real_node_group_users, get_addon_preferences
 
 _HASH_PROP = "bp_library_hash"
 _SINGLE_USER_PROP = "bp_library_single_user"
@@ -31,6 +32,8 @@ def resolve_external_library_path(prefs=None) -> Path | None:
     raw = str(getattr(prefs, "node_library_dir", "") or "").strip() if prefs is not None else ""
     if not raw:
         return None
+    if raw.startswith("//") and not bpy.data.filepath:
+        return None
     try:
         resolved = Path(bpy.path.abspath(raw)).expanduser()
         return resolved if resolved.exists() else None
@@ -39,13 +42,23 @@ def resolve_external_library_path(prefs=None) -> Path | None:
 
 
 def _iter_external_blend_files(root: Path) -> list[Path]:
-    if root.is_file() and root.suffix.lower() == ".blend":
-        return [root]
-    if not root.is_dir():
+    try:
+        if root.is_file() and root.suffix.lower() == ".blend":
+            return [root]
+        if not root.is_dir():
+            return []
+        entries = sorted(root.iterdir())
+    except OSError:
         return []
-    files = sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".blend")
-    for sub in sorted(p for p in root.iterdir() if p.is_dir()):
-        files.extend(sorted(p for p in sub.iterdir() if p.is_file() and p.suffix.lower() == ".blend"))
+    files = [p for p in entries if p.is_file() and p.suffix.lower() == ".blend"]
+    for sub in entries:
+        if not sub.is_dir():
+            continue
+        try:
+            sub_entries = sorted(sub.iterdir())
+        except OSError:
+            continue
+        files.extend(p for p in sub_entries if p.is_file() and p.suffix.lower() == ".blend")
     return files
 
 
@@ -124,7 +137,15 @@ _STRUCT_NODE_ATTRS = (
     "mode",
     "from_max",
     "is_active_output",
+    "uv_map",
+    "layer_name",
+    "factor_mode",
+    "rotation_type",
+    "from_instancer",
 )
+
+
+_IMG_NUMERIC_SUFFIX_RE = re.compile(r"\.\d{3}$")
 
 
 def _hashable_val(val):
@@ -182,9 +203,13 @@ def _compute_library_group_hash(
             im = getattr(n, "image", None)
             if im is not None:
                 cspace = getattr(getattr(im, "colorspace_settings", None), "name", "")
-                img_sig = f"{im.name}:{tuple(im.size)}:{cspace}"
+                norm_im_name = _IMG_NUMERIC_SUFFIX_RE.sub("", im.name)
+                is_dirty = bool(getattr(im, "is_dirty", False))
+                img_sig = f"{norm_im_name}:{tuple(im.size)}:{cspace}:{int(is_dirty)}"
             else:
                 img_sig = "NONE"
+        obj_ref = getattr(n, "object", None)
+        obj_sig = obj_ref.name if obj_ref is not None else ""
         attrs_sig = [getattr(n, attr, None) for attr in _STRUCT_NODE_ATTRS]
         ins_sig = [
             (idx, getattr(inp, "identifier", inp.name), _hashable_val(getattr(inp, "default_value", None)))
@@ -233,6 +258,7 @@ def _compute_library_group_hash(
                 bool(n.hide),
                 child_h,
                 img_sig,
+                obj_sig,
                 _hashable_val(attrs_sig),
                 ins_sig,
                 outs_sig,
@@ -253,8 +279,34 @@ def _compute_library_group_hash(
         for lk in ng.links
     )
 
+    anim = getattr(ng, "animation_data", None)
+    driver_sigs = []
+    if anim is not None and getattr(anim, "drivers", None):
+        for fc in anim.drivers:
+            drv = getattr(fc, "driver", None)
+            if drv is None:
+                continue
+            vars_sig = [
+                (
+                    v.name,
+                    v.type,
+                    [
+                        (
+                            t.id.name if getattr(t, "id", None) is not None else "",
+                            getattr(t, "data_path", ""),
+                            getattr(t, "transform_type", ""),
+                            getattr(t, "transform_space", ""),
+                        )
+                        for t in v.targets
+                    ],
+                )
+                for v in drv.variables
+            ]
+            driver_sigs.append((fc.data_path, int(fc.array_index), drv.type, drv.expression, vars_sig))
+        driver_sigs.sort()
+
     payload = json.dumps(
-        {"type": ng.type, "iface": iface_sig, "nodes": node_sigs, "links": link_sigs},
+        {"type": ng.type, "iface": iface_sig, "nodes": node_sigs, "links": link_sigs, "drivers": driver_sigs},
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -279,6 +331,7 @@ def load_node_group_datablock(group_name: str, single_user: bool = False) -> bpy
     from .utility_nodes import build_builtin_utility_group, has_builtin_utility_group
 
     existing = None
+    was_newly_loaded = False
     memo: dict[int, str] = {}
     pristine_by_key: dict[tuple[str, str], bpy.types.NodeTree] = {}
     for g in bpy.data.node_groups:
@@ -296,6 +349,7 @@ def load_node_group_datablock(group_name: str, single_user: bool = False) -> bpy
             existing = g
 
     if existing is None:
+        was_newly_loaded = True
         if has_builtin_utility_group(group_name):
             before_ptrs = {g.as_pointer() for g in bpy.data.node_groups}
             loaded = build_builtin_utility_group(group_name)
@@ -341,6 +395,31 @@ def load_node_group_datablock(group_name: str, single_user: bool = False) -> bpy
                 raise RuntimeError(f"Failed to load node group '{group_name}' from {ext_path.name}")
 
             new_groups = [g for g in bpy.data.node_groups if g.as_pointer() not in before_ptrs]
+            if loaded.bl_idname != "ShaderNodeTree":
+                loaded_idname = loaded.bl_idname
+                pending_cleanup = list(new_groups)
+                while pending_cleanup:
+                    removed_any = False
+                    rem = []
+                    for g in pending_cleanup:
+                        try:
+                            if g.name not in bpy.data.node_groups:
+                                continue
+                            if count_real_node_group_users(g) == 0:
+                                g.use_fake_user = False
+                                bpy.data.node_groups.remove(g, do_unlink=True)
+                                removed_any = True
+                            else:
+                                rem.append(g)
+                        except (ReferenceError, RuntimeError):
+                            pass
+                    if not removed_any:
+                        break
+                    pending_cleanup = rem
+                raise ValueError(
+                    f"Node group '{group_name}' in {ext_path.name} is not a ShaderNodeTree ({loaded_idname})"
+                )
+
             origin_by_ptr: dict[int, str] = {}
             tag_memo = {}
             for g in new_groups:
@@ -382,20 +461,38 @@ def load_node_group_datablock(group_name: str, single_user: bool = False) -> bpy
                 loaded["bp_library_group"] = group_name
                 loaded[_HASH_PROP] = _compute_library_group_hash(loaded, memo={})
 
-            for g in new_groups:
-                g_ptr = g.as_pointer()
-                if g_ptr in rebind_map and g != loaded:
+            pending_dups = [
+                g for g in new_groups if g.as_pointer() in rebind_map and g != loaded
+            ]
+            while pending_dups:
+                removed_any = False
+                rem_dups = []
+                for g in pending_dups:
                     try:
-                        if g.users == 0:
+                        if g.name not in bpy.data.node_groups:
+                            continue
+                        if count_real_node_group_users(g) == 0:
                             g.use_fake_user = False
                             bpy.data.node_groups.remove(g, do_unlink=True)
+                            removed_any = True
+                        else:
+                            rem_dups.append(g)
                     except (ReferenceError, RuntimeError):
                         pass
+                if not removed_any:
+                    break
+                pending_dups = rem_dups
 
             existing = loaded
 
     if single_user:
+        if was_newly_loaded and count_real_node_group_users(existing) == 0:
+            existing.use_fake_user = False
+            existing["bp_library_group"] = group_name
+            existing[_SINGLE_USER_PROP] = True
+            return existing
         copied = existing.copy()
+        copied.use_fake_user = False
         copied["bp_library_group"] = group_name
         copied[_SINGLE_USER_PROP] = True
         return copied

@@ -438,7 +438,8 @@ def draw_user_materials_ui(layout: bpy.types.UILayout, context: bpy.types.Contex
             draw_wrapped_label(layout, msg, context, icon="INFO")
             return
         layout.template_icon_view(props, "user_layer_active_item", show_labels=True, scale=5.0, scale_popup=4.5)
-        active = props.user_layer_active_item or items[0][0]
+        valid_ids = {it[0] for it in items}
+        active = props.user_layer_active_item if props.user_layer_active_item in valid_ids else items[0][0]
         arow = layout.row(align=True)
         arow.scale_y = 1.2
         arow.operator("bp.load_layer_preset", text="Insert", icon="APPEND_BLEND").item_id = active
@@ -482,7 +483,7 @@ def draw_user_materials_ui(layout: bpy.types.UILayout, context: bpy.types.Contex
     )
 
     slug = props.user_mat_active_item
-    entry = get_user_material_entry(slug, context) or filtered[0]
+    entry = next((e for e in filtered if e.slug == slug), filtered[0])
 
     cat_map = dict(USER_MATERIAL_CATEGORIES)
     cat_lbl = cat_map.get(entry.category, entry.category)

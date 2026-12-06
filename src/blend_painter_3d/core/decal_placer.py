@@ -132,7 +132,10 @@ def _redraw(context):
 
 
 def _draw_outline(placement):
-    matrix = placement.empty.matrix_world
+    try:
+        matrix = placement.empty.matrix_world
+    except ReferenceError:
+        return
     corners = [matrix @ Vector((x, y, 0.0)) for x, y in
                ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))]
     origin = matrix.translation
@@ -331,11 +334,25 @@ class DecalPlacement:
             if _is_dynamic_mixer(target) or (pbr and _is_layer_like(target)):
                 return target
         if pbr:
+            saved_out_links = [
+                (out.name, lk.to_socket, bool(lk.is_muted))
+                for out in outputs
+                for lk in list(out.links)
+            ]
             layer = instantiate_core_node(self.tree, "BP_LAYER_FULL")
             layer.location = (self.node.location.x, self.node.location.y + 240)
             mixer = wire_decal_after_add(self.tree, self.node, layer)
             if mixer is None:
                 self.tree.nodes.remove(layer)
+                return None
+            for out_name, dest_sock, was_muted in saved_out_links:
+                if out_name in mixer.outputs:
+                    for old_lk in list(dest_sock.links):
+                        if old_lk.from_node == self.node:
+                            self.tree.links.remove(old_lk)
+                    new_lk = self.tree.links.new(mixer.outputs[out_name], dest_sock)
+                    if new_lk is not None and was_muted:
+                        new_lk.is_muted = True
             return mixer
         channel = "Normal" if "Normal" in outputs else "Color"
         if channel not in outputs or "Mask" not in outputs:
@@ -370,6 +387,7 @@ class DecalPlacement:
             channel = {"S": "Size", "R": "Spin", "D": "Depth"}[event.type]
             self.drag = channel if self.drag != channel else ""
             self.last_mouse_x = event.mouse_x
+            _redraw(context)
         if event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"} and region is not None:
             channel = "Spin" if event.ctrl else "Depth" if event.alt else "Size"
             self.adjust(context, channel, 1 if event.type == "WHEELUPMOUSE" else -1, event.shift)

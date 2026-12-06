@@ -64,6 +64,18 @@ def _format_map_filename(
     return f"{stem}.{ext}"
 
 
+def _replace_udim_tile_number(name: str, tile_num: int | str) -> str:
+    """Replace only the trailing UDIM token (.<UDIM>. or .1001.) right before the file extension."""
+    target = str(tile_num)
+    if "<UDIM>" in name:
+        head, tail = name.rsplit("<UDIM>", 1)
+        return f"{head}{target}{tail}"
+    dot_ext = name.rfind(".")
+    if dot_ext > 5 and name[dot_ext - 5 : dot_ext] == ".1001":
+        return f"{name[:dot_ext - 5]}.{target}{name[dot_ext:]}"
+    return name
+
+
 def _format_extension(fmt: str, is_normal: bool, has_alpha: bool = False) -> tuple[str, str]:
     """Return (resolved_blender_format, file_extension)."""
     if fmt == "JPEG" and (is_normal or has_alpha):
@@ -148,31 +160,77 @@ def save_image_configured(
                 udim_path = filepath.with_name(f"{filepath.stem}.<UDIM>{filepath.suffix}")
             else:
                 udim_path = filepath
-            image.filepath_raw = str(udim_path)
-            image.file_format = resolved_fmt
-            image.save()
-            # Re-save each planned UDIM tile through save_render so BW / RGBA / compression / bit-depth / EXR settings apply
             tile_nums = sorted(t.number for t in getattr(image, "tiles", ())) or [1001]
             cspace_name = image.colorspace_settings.name
-            for tnum in tile_nums:
-                tile_fp = udim_path.with_name(udim_path.name.replace("<UDIM>", str(tnum)))
-                if not tile_fp.exists():
-                    continue
-                if allowed_tiles is not None and tnum not in allowed_tiles:
+            if resolved_fmt in {"WEBP", "JPEG"}:
+                # Extract tiles once in a lossless intermediate format so lossy codecs encode only once.
+                raw_fmt = "OPEN_EXR" if bool(getattr(image, "is_float", False)) else "PNG"
+                raw_ext = "exr" if raw_fmt == "OPEN_EXR" else "png"
+                with tempfile.TemporaryDirectory(prefix="bp_udim_lossless_") as tmp_dir:
+                    raw_udim = Path(tmp_dir) / f"tile.<UDIM>.{raw_ext}"
+                    saved_iset = (iset.file_format, iset.color_mode, iset.color_depth, iset.compression, iset.exr_codec)
                     try:
-                        tile_fp.unlink()
-                    except OSError:
-                        pass
-                    continue
-                tile_im = bpy.data.images.load(str(tile_fp), check_existing=False)
-                try:
-                    tile_im.colorspace_settings.name = cspace_name
-                    if has_alpha and hasattr(tile_im, "alpha_mode"):
-                        tile_im.alpha_mode = "STRAIGHT"
-                    tile_im.save_render(filepath=str(tile_fp), scene=scene)
-                finally:
-                    bpy.data.images.remove(tile_im, do_unlink=True)
-            saved_path = udim_path.with_name(udim_path.name.replace("<UDIM>", "1001"))
+                        iset.file_format = raw_fmt
+                        if raw_fmt == "OPEN_EXR":
+                            iset.color_mode = "RGBA" if has_alpha else "RGB"
+                            iset.color_depth = "32"
+                            iset.exr_codec = "ZIP"
+                        else:
+                            iset.color_mode = "RGBA" if has_alpha else "RGB"
+                            iset.color_depth = "8"
+                            iset.compression = 0
+                        image.filepath_raw = str(raw_udim)
+                        image.file_format = raw_fmt
+                        image.save()
+                    finally:
+                        (
+                            iset.file_format,
+                            iset.color_mode,
+                            iset.color_depth,
+                            iset.compression,
+                            iset.exr_codec,
+                        ) = saved_iset
+                    for tnum in tile_nums:
+                        if allowed_tiles is not None and tnum not in allowed_tiles:
+                            continue
+                        raw_tile = Path(tmp_dir) / f"tile.{tnum}.{raw_ext}"
+                        if not raw_tile.exists():
+                            continue
+                        out_tile = udim_path.with_name(_replace_udim_tile_number(udim_path.name, tnum))
+                        tile_im = bpy.data.images.load(str(raw_tile), check_existing=False)
+                        try:
+                            tile_im.colorspace_settings.name = cspace_name
+                            if has_alpha and hasattr(tile_im, "alpha_mode"):
+                                tile_im.alpha_mode = "STRAIGHT"
+                            tile_im.save_render(filepath=str(out_tile), scene=scene)
+                        finally:
+                            bpy.data.images.remove(tile_im, do_unlink=True)
+                image.filepath_raw = str(udim_path)
+                image.file_format = resolved_fmt
+            else:
+                image.filepath_raw = str(udim_path)
+                image.file_format = resolved_fmt
+                image.save()
+                # Re-save each planned UDIM tile through save_render so BW / RGBA / compression / bit-depth / EXR settings apply
+                for tnum in tile_nums:
+                    tile_fp = udim_path.with_name(_replace_udim_tile_number(udim_path.name, tnum))
+                    if not tile_fp.exists():
+                        continue
+                    if allowed_tiles is not None and tnum not in allowed_tiles:
+                        try:
+                            tile_fp.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    tile_im = bpy.data.images.load(str(tile_fp), check_existing=False)
+                    try:
+                        tile_im.colorspace_settings.name = cspace_name
+                        if has_alpha and hasattr(tile_im, "alpha_mode"):
+                            tile_im.alpha_mode = "STRAIGHT"
+                        tile_im.save_render(filepath=str(tile_fp), scene=scene)
+                    finally:
+                        bpy.data.images.remove(tile_im, do_unlink=True)
+            saved_path = udim_path.with_name(_replace_udim_tile_number(udim_path.name, 1001))
         else:
             image.filepath_raw = str(filepath)
             image.file_format = resolved_fmt
@@ -277,7 +335,16 @@ def _group_output_uses_ao_or_bevel(
     res = False
     start_lk = _active_link(g_in)
     if start_lk is not None and start_lk.from_node is not None:
-        stack: list[bpy.types.Node] = [start_lk.from_node]
+        start_node = start_lk.from_node
+        if (
+            start_node.type == "GROUP"
+            and start_node.node_tree is not None
+            and not getattr(start_node, "mute", False)
+            and start_lk.from_socket is not None
+            and _group_output_uses_ao_or_bevel(start_node.node_tree, start_lk.from_socket, memo, visiting)
+        ):
+            res = True
+        stack: list[bpy.types.Node] = [] if res else [start_node]
         seen_nodes: set[int] = set()
         while stack:
             n = stack.pop()
@@ -288,10 +355,6 @@ def _group_output_uses_ao_or_bevel(
             if n.type in {"AMBIENT_OCCLUSION", "BEVEL"} and not getattr(n, "mute", False):
                 res = True
                 break
-            if n.type == "GROUP" and n.node_tree is not None and not getattr(n, "mute", False):
-                # Check whichever output(s) actually lead downstream in this search only if needed;
-                # any linked output feeding active links into `n` was traversed when reaching `n`.
-                pass
             for inp in n.inputs:
                 lk = _active_link(inp)
                 if lk is None or lk.from_node is None or lk.from_socket is None:
@@ -311,12 +374,65 @@ def _group_output_uses_ao_or_bevel(
     return res
 
 
+def _plan_active_bake_channels(plan: _ObjectBakePlan) -> set[str]:
+    """Return the set of shader channel keys actually evaluated by `plan`."""
+    channels = {entry[0] for entry in plan.emit_passes}
+    channels.update(plan.orm_needed_keys)
+    if plan.embed_alpha_in_color:
+        channels.update({"Color", "Alpha"})
+    if plan.need_emission:
+        channels.update({"EmissionColor", "EmissionStrength"})
+    return channels
+
+
+def _active_inputs_for_node(
+    node: bpy.types.Node,
+    active_channels: set[str] | None,
+) -> list[bpy.types.NodeSocket]:
+    """Return the subset of `node.inputs` relevant to `active_channels` during AO pre-cache discovery."""
+    if getattr(node, "mute", False):
+        if node.type in {"BSDF_PRINCIPLED", "EMISSION", "BSDF_TRANSPARENT"}:
+            return []
+        if node.type == "MIX_SHADER":
+            return [ilk.from_socket for ilk in node.internal_links if ilk.from_socket is not None] or list(node.inputs[1:2])
+    if active_channels is None:
+        return list(node.inputs)
+    if node.type == "BSDF_PRINCIPLED":
+        wanted: set[str] = set()
+        if "Color" in active_channels:
+            wanted.add("Base Color")
+        if "Roughness" in active_channels:
+            wanted.add("Roughness")
+        if "Metallic" in active_channels:
+            wanted.add("Metallic")
+        if "Alpha" in active_channels:
+            wanted.add("Alpha")
+        if "EmissionColor" in active_channels or "EmissionStrength" in active_channels:
+            wanted.update({"Emission Color", "Emission Strength"})
+        if "Normal" in active_channels or "NDirectX" in active_channels or "Height" in active_channels:
+            wanted.add("Normal")
+        if "Height" in active_channels:
+            wanted.add("Base Color")
+        return [inp for inp in node.inputs if inp.name in wanted]
+    if node.type == "EMISSION":
+        wanted_em: set[str] = set()
+        if "Color" in active_channels or "EmissionColor" in active_channels or "EmissionStrength" in active_channels:
+            wanted_em.add("Color")
+        if "EmissionStrength" in active_channels or "EmissionColor" in active_channels:
+            wanted_em.add("Strength")
+        return [inp for inp in node.inputs if inp.name in wanted_em]
+    if node.type == "BSDF_TRANSPARENT":
+        return [inp for inp in node.inputs if inp.name == "Color"] if "Color" in active_channels else []
+    return list(node.inputs)
+
+
 def _collect_reachable_ao_group_outputs(
     nt: bpy.types.NodeTree,
     mat_out: bpy.types.Node,
     ao_memo: dict[tuple[int, str], bool] | None = None,
+    active_channels: set[str] | None = None,
 ) -> list[tuple[bpy.types.Node, bpy.types.NodeSocket, list[bpy.types.NodeSocket]]]:
-    """Collect active Surface-reachable top-level Group non-shader outputs using AO/Bevel in bottom-up order."""
+    """Collect active Surface-reachable top-level Group scalar/color outputs using AO/Bevel in bottom-up order."""
     surf = mat_out.inputs.get("Surface")
     surf_lk = _active_link(surf)
     if surf_lk is None or surf_lk.from_node is None:
@@ -332,6 +448,10 @@ def _collect_reachable_ao_group_outputs(
 
     # Iterative explicit post-order traversal avoids Python recursion limit on 1000+ node chains.
     stack: list[tuple[bpy.types.Node, bool]] = [(surf_lk.from_node, False)]
+    if active_channels is None or "Height" in active_channels:
+        disp_lk = _active_link(mat_out.inputs.get("Displacement"))
+        if disp_lk is not None and disp_lk.from_node is not None:
+            stack.append((disp_lk.from_node, False))
     while stack:
         node, exiting = stack.pop()
         n_ptr = node.as_pointer()
@@ -349,17 +469,19 @@ def _collect_reachable_ao_group_outputs(
         stack.append((node, True))
 
         children: list[bpy.types.Node] = []
-        for inp in node.inputs:
+        for inp in _active_inputs_for_node(node, active_channels):
             lk = _active_link(inp)
             if lk is None or lk.from_node is None or lk.from_socket is None:
                 continue
             fn = lk.from_node
             fsock = lk.from_socket
+            # Never EMIT-precache VECTOR/Normal outputs: Cycles EMIT clamps negative vector components to 0.
             if (
                 fn.type == "GROUP"
                 and fn.node_tree is not None
                 and not getattr(fn, "mute", False)
-                and fsock.type != "SHADER"
+                and fsock.type not in {"SHADER", "VECTOR"}
+                and inp.type != "VECTOR"
                 and _group_output_uses_ao_or_bevel(fn.node_tree, fsock, ao_memo)
             ):
                 ok = (fn.as_pointer(), getattr(fsock, "identifier", fsock.name))
@@ -1007,15 +1129,17 @@ def _follow_reroutes(sock: bpy.types.NodeSocket | None) -> bpy.types.NodeSocket 
             rlk = _active_link(rin)
             cur = rlk.from_socket if rlk is not None else None
             continue
-        if cur.node.type == "GROUP" and getattr(cur.node, "mute", False):
+        if cur.node.type in {"GROUP", "MIX_SHADER"} and getattr(cur.node, "mute", False):
             ptr = cur.as_pointer()
             if ptr in visited:
-                raise RuntimeError("Cyclic muted Group detected in shader tree.")
+                raise RuntimeError(f"Cyclic muted {cur.node.type} detected in shader tree.")
             visited.add(ptr)
             in_sock = next(
                 (ilk.from_socket for ilk in cur.node.internal_links if ilk.to_socket == cur),
                 None,
             )
+            if in_sock is None and cur.node.type == "MIX_SHADER" and len(cur.node.inputs) > 1:
+                in_sock = cur.node.inputs[1]
             if in_sock is None:
                 return None
             glk = _active_link(in_sock)
@@ -1051,7 +1175,9 @@ def _is_pure_transparent_branch(
     visiting.add(state_key)
     res = False
     node = from_sock.node
-    if node.type == "BSDF_TRANSPARENT":
+    if getattr(node, "mute", False) and node.type in {"BSDF_PRINCIPLED", "EMISSION", "BSDF_TRANSPARENT"}:
+        res = False
+    elif node.type == "BSDF_TRANSPARENT":
         res = True
     elif node.type == "MIX_SHADER":
         fac_in = node.inputs[0]
@@ -1092,7 +1218,7 @@ def _validate_shader_for_bake(nt: bpy.types.NodeTree) -> None:
     if mat_out is None:
         return
     surf = mat_out.inputs.get("Surface")
-    if _active_link(surf) is None:
+    if _follow_reroutes(surf) is None:
         return
 
     visiting: set[tuple[int, tuple[int, ...]]] = set()
@@ -1416,6 +1542,11 @@ def _extract_channel_socket(
         memo[memo_key] = result_sock
         return result_sock
 
+    if node.type in {"BSDF_PRINCIPLED", "BSDF_TRANSPARENT", "EMISSION"} and getattr(node, "mute", False):
+        if channel_key == "Color":
+            return _finish(_make_temp_const(nt, guard, "RGBA", (0.0, 0.0, 0.0, 1.0)))
+        return _finish(_make_temp_const(nt, guard, kind, fallback_val))
+
     if node.type == "BSDF_PRINCIPLED":
         if channel_key == "Height":
             return _finish(_resolve_height_socket(nt, node, guard))
@@ -1611,6 +1742,9 @@ def _extract_normal_socket(
         memo[memo_key] = res
         return res
 
+    if node.type in {"BSDF_PRINCIPLED", "EMISSION", "BSDF_TRANSPARENT"} and getattr(node, "mute", False):
+        return _finish_n(None)
+
     if node.type == "BSDF_PRINCIPLED":
         norm_in = node.inputs.get("Normal")
         nlk = _active_link(norm_in)
@@ -1731,7 +1865,7 @@ def _route_channel_for_emit(
             if mat_out is None:
                 continue
             surf = mat_out.inputs.get("Surface")
-            if _active_link(surf) is None:
+            if _follow_reroutes(surf) is None:
                 continue
 
             src_sock = _extract_channel_socket(nt, surf, channel_key, guard)
@@ -1755,7 +1889,7 @@ def _isolate_normal_shader(guard: _BakeStateGuard, objs: list[bpy.types.Object],
             if mat_out is None:
                 continue
             surf = mat_out.inputs.get("Surface")
-            if _active_link(surf) is None:
+            if _follow_reroutes(surf) is None:
                 continue
 
             norm_sock = _extract_normal_socket(nt, surf, guard)
@@ -1793,6 +1927,7 @@ def _iter_precache_ao_bevel_masks(
     samples_ao: int,
     use_udim: bool = False,
     udim_count: int = 1,
+    active_channels: set[str] | None = None,
 ):
     """Pre-bake reachable AO/Bevel procedural group outputs once so PBR passes don't re-raytrace them."""
     scene = bpy.context.scene
@@ -1810,7 +1945,9 @@ def _iter_precache_ao_bevel_masks(
         if mat_out is None:
             continue
 
-        targets = _collect_reachable_ao_group_outputs(nt, mat_out, ao_memo=ao_memo)
+        targets = _collect_reachable_ao_group_outputs(
+            nt, mat_out, ao_memo=ao_memo, active_channels=active_channels
+        )
         for node, out_sock, downstream in targets:
             if not downstream:
                 continue
@@ -2160,7 +2297,7 @@ def _expand_baked_path_variants(fp_str: str, tiles: set[int] | None = None) -> s
         out.add(os.path.normcase(os.path.abspath(abs_fp)))
         if tiles and ".1001." in abs_fp:
             for tnum in tiles:
-                out.add(os.path.normcase(os.path.abspath(abs_fp.replace(".1001.", f".{tnum}."))))
+                out.add(os.path.normcase(os.path.abspath(_replace_udim_tile_number(abs_fp, tnum))))
     return out
 
 
@@ -2256,12 +2393,15 @@ def _resolve_non_colliding_filepath(
     if map_tok and map_tok not in cand.stem:
         candidates.append(map_tok)
     candidates.extend([mat_tok, f"{mat_tok}_{map_tok}", f"{mat_tok}_s{slot_idx}"])
-    candidates.extend(f"{mat_tok}_s{slot_idx}_{i}" for i in range(2, 50))
     for extra in candidates:
         disambig = cand.with_name(f"{cand.stem}_{extra}{cand.suffix}")
         if not _conflicts(disambig):
             return disambig
-    return cand
+    for i in range(2, 10000):
+        disambig = cand.with_name(f"{cand.stem}_{mat_tok}_s{slot_idx}_{i}{cand.suffix}")
+        if not _conflicts(disambig):
+            return disambig
+    raise ValueError(f"Could not find a non-colliding output filepath for '{cand.name}'.")
 
 
 def _get_source_material_name(obj: bpy.types.Object) -> str:
@@ -2345,7 +2485,11 @@ def _resolve_object_bake_plan(
     orm_needed_keys = {_ORM_KEY_LOOKUP[ch] for ch in pack_channels if ch in _ORM_KEY_LOOKUP} if pack_key else set()
     pack_res = (
         base_res
-        if any(_ORM_KEY_LOOKUP.get(ch) == "Height" for ch in pack_channels)
+        if any(
+            _ORM_KEY_LOOKUP.get(ch) == "Height"
+            or (embed_alpha_in_color and _ORM_KEY_LOOKUP.get(ch) == "Alpha")
+            for ch in pack_channels
+        )
         else gray_res
     )
 
@@ -2521,7 +2665,7 @@ _PREVIEW_CH_ABBR: dict[str, str] = {
 }
 
 
-def get_bake_preview_info(context: bpy.types.Context) -> BakePreviewInfo:
+def get_bake_preview_info(context: bpy.types.Context, *, from_ui: bool = False) -> BakePreviewInfo:
     """Inspect active selection, shader features, and props without mutating Blender state."""
     props = get_scene_props(context)
     if props is None:
@@ -2590,7 +2734,7 @@ def get_bake_preview_info(context: bpy.types.Context) -> BakePreviewInfo:
         o for o in (source_objs if high_to_low and source_objs else target_objs) if o is not None and o.type == "MESH"
     ]
     mat_feat_cache: dict[int, ShaderExportFeatures] = {}
-    features = analyze_shader_export_features(inspect_objs, mat_feat_cache=mat_feat_cache)
+    features = analyze_shader_export_features(inspect_objs, mat_feat_cache=mat_feat_cache, from_ui=from_ui)
     if features.unsupported_shaders:
         _add_issue(f"Unsupported shader for bake: {', '.join(features.unsupported_shaders)}")
 
@@ -2806,11 +2950,15 @@ class _BakeJobRunner:
 def run_pbr_bake(context: bpy.types.Context, operator: bpy.types.Operator | None = None) -> bool:
     """Run the staged bake to completion for scripting and background Blender."""
     runner = _BakeJobRunner(context, operator)
-    if not runner.prepare():
-        return False
-    while runner.step_next():
-        pass
-    return runner.commit_and_finish()
+    try:
+        if not runner.prepare():
+            return False
+        while runner.step_next():
+            pass
+        return runner.commit_and_finish()
+    except BaseException:
+        runner.abort_and_rollback()
+        raise
 
 
 def _snapshot_bp_id_props(id_block) -> dict[str, object]:
@@ -2886,10 +3034,13 @@ def _restore_material_in_place(target_mat: bpy.types.Material, backup_mat: bpy.t
 
 
 @contextmanager
-def _rollback_baked_assignments(auto_assign_queue):
+def _rollback_baked_assignments(auto_assign_queue, *, temp_slot_swaps=()):
     """Snapshot object slots and existing baked materials; restore all state if batch assignment fails."""
     from .baked_material_tools import _poly_indices
 
+    swapped_map: dict[tuple[int, int], bpy.types.Material] = {
+        (o.as_pointer(), int(sidx)): orig_mat for o, sidx, orig_mat in (temp_slot_swaps or ())
+    }
     seen_objs: set[int] = set()
     obj_snapshots = []
     candidate_mats: dict[int, bpy.types.Material] = {}
@@ -2899,11 +3050,19 @@ def _rollback_baked_assignments(auto_assign_queue):
             continue
         seen_objs.add(optr)
         mesh = a_obj.data
+        snap_slots = [
+            (swapped_map.get((optr, idx), slot.material), slot.link)
+            for idx, slot in enumerate(a_obj.material_slots)
+        ]
+        snap_mesh_mats = list(mesh.materials) if mesh is not None else []
+        for idx, (smat, slink) in enumerate(snap_slots):
+            if slink == "DATA" and idx < len(snap_mesh_mats) and (optr, idx) in swapped_map:
+                snap_mesh_mats[idx] = smat
         obj_snapshots.append((
             a_obj,
             mesh,
-            list(mesh.materials) if mesh is not None else [],
-            [(slot.material, slot.link) for slot in a_obj.material_slots],
+            snap_mesh_mats,
+            snap_slots,
             _poly_indices(a_obj) if mesh is not None and mesh.users == 1 else None,
             int(a_obj.active_material_index),
             _snapshot_bp_id_props(a_obj),
@@ -2919,9 +3078,9 @@ def _rollback_baked_assignments(auto_assign_queue):
                 val = a_obj.get(key)
                 if isinstance(val, bpy.types.Material):
                     candidate_mats[val.as_pointer()] = val
-        for slot in a_obj.material_slots:
-            if slot.material is not None and slot.material.get("bp_is_baked"):
-                candidate_mats[slot.material.as_pointer()] = slot.material
+        for smat, _slink in snap_slots:
+            if smat is not None and smat.get("bp_is_baked"):
+                candidate_mats[smat.as_pointer()] = smat
 
     mat_backups: list[tuple[bpy.types.Material, bpy.types.Material]] = []
     old_disk_imgs: set[bpy.types.Image] = set()
@@ -2994,7 +3153,17 @@ def _rollback_baked_assignments(auto_assign_queue):
                             abs_fp = Path(bpy.path.abspath(raw_fp, library=getattr(im, "library", None)))
                         except (OSError, ValueError, TypeError):
                             abs_fp = None
-                        if abs_fp is not None and abs_fp.is_file():
+                        can_reload = False
+                        if abs_fp is not None:
+                            if im.source == "TILED" or "<UDIM>" in abs_fp.name:
+                                tile_nums = [int(t.number) for t in getattr(im, "tiles", ())] or [1001]
+                                can_reload = any(
+                                    abs_fp.with_name(_replace_udim_tile_number(abs_fp.name, tnum)).is_file()
+                                    for tnum in tile_nums
+                                )
+                            else:
+                                can_reload = abs_fp.is_file()
+                        if can_reload:
                             try:
                                 im.reload()
                             except RuntimeError:
@@ -3012,15 +3181,149 @@ def _rollback_baked_assignments(auto_assign_queue):
                     pass
 
 
+@contextmanager
+def _rollback_reuse_images(reuse_commit_updates):
+    """Snapshot Reuse Images before commit so post-publish failures restore metadata, pack state, and pixels."""
+    snaps = []
+    seen_ptrs: set[int] = set()
+    for r_im, _w_im, _t_cs, _r_fp, is_tiled in reuse_commit_updates:
+        ptr = r_im.as_pointer()
+        if ptr in seen_ptrs:
+            continue
+        seen_ptrs.add(ptr)
+        was_packed = bool(r_im.packed_file is not None or len(getattr(r_im, "packed_files", ())) > 0)
+        packed_single: bytes | None = None
+        packed_tiles: dict[int, bytes] = {}
+        raw_pixels: np.ndarray | None = None
+        if was_packed:
+            if is_tiled:
+                for t in getattr(r_im, "tiles", ()):
+                    pf = next(
+                        (
+                            p
+                            for p in getattr(r_im, "packed_files", ())
+                            if f".{t.number}." in (getattr(p, "filepath", "") or "")
+                        ),
+                        None,
+                    )
+                    if pf is not None and getattr(pf, "packed_file", None) is not None:
+                        packed_tiles[int(t.number)] = bytes(pf.packed_file.data)
+            elif r_im.packed_file is not None:
+                packed_single = bytes(r_im.packed_file.data)
+        elif not is_tiled and len(r_im.pixels) > 0:
+            raw_pixels = np.empty(len(r_im.pixels), dtype=np.float32)
+            r_im.pixels.foreach_get(raw_pixels)
+        snaps.append((
+            r_im,
+            str(r_im.filepath_raw),
+            str(r_im.colorspace_settings.name),
+            str(getattr(r_im, "source", "FILE")),
+            was_packed,
+            is_tiled,
+            packed_single,
+            packed_tiles,
+            raw_pixels,
+        ))
+    try:
+        yield
+    except BaseException:
+        for r_im, prev_fp, prev_cs, prev_src, was_packed, is_tiled, packed_single, packed_tiles, raw_pixels in snaps:
+            try:
+                if r_im.packed_file is not None or len(getattr(r_im, "packed_files", ())) > 0:
+                    try:
+                        r_im.unpack(method="REMOVE")
+                    except RuntimeError:
+                        pass
+                if getattr(r_im, "source", "FILE") != prev_src:
+                    try:
+                        r_im.source = prev_src
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                r_im.filepath_raw = prev_fp
+                r_im.colorspace_settings.name = prev_cs
+                if was_packed and is_tiled and packed_tiles:
+                    with tempfile.TemporaryDirectory(prefix="bp_reuse_rb_") as rb_td:
+                        base_name = Path(prev_fp).name if prev_fp else "reuse.<UDIM>.png"
+                        if "<UDIM>" not in base_name:
+                            stem, ext = os.path.splitext(base_name)
+                            base_name = f"{stem}.<UDIM>{ext or '.png'}"
+                        for tnum, blob in packed_tiles.items():
+                            (Path(rb_td) / _replace_udim_tile_number(base_name, tnum)).write_bytes(blob)
+                        r_im.filepath_raw = str(Path(rb_td) / base_name)
+                        r_im.reload()
+                        r_im.pack()
+                        r_im.filepath_raw = prev_fp
+                elif was_packed and packed_single is not None:
+                    with tempfile.TemporaryDirectory(prefix="bp_reuse_rb_") as rb_td:
+                        ext = Path(prev_fp).suffix or ".png"
+                        tmp_fp = Path(rb_td) / f"reuse{ext}"
+                        tmp_fp.write_bytes(packed_single)
+                        r_im.filepath_raw = str(tmp_fp)
+                        r_im.reload()
+                        r_im.pack()
+                        r_im.filepath_raw = prev_fp
+                elif raw_pixels is not None and len(r_im.pixels) == len(raw_pixels):
+                    r_im.pixels.foreach_set(raw_pixels)
+                elif prev_fp:
+                    abs_prev = Path(bpy.path.abspath(prev_fp, library=getattr(r_im, "library", None)))
+                    if is_tiled:
+                        tile_nums = [int(t.number) for t in getattr(r_im, "tiles", ())] or [1001]
+                        if any(abs_prev.with_name(_replace_udim_tile_number(abs_prev.name, t)).is_file() for t in tile_nums):
+                            r_im.reload()
+                            if was_packed:
+                                r_im.pack()
+                    elif abs_prev.is_file():
+                        r_im.reload()
+                        if was_packed:
+                            r_im.pack()
+            except (ReferenceError, RuntimeError, OSError, ValueError):
+                pass
+        raise
+
+
 def _iter_pbr_bake(context, operator=None):
     from .baked_material_tools import procedural_slot_views
 
     props = get_scene_props(context)
     if props is None or props.is_baking:
         return False
-    objects = [obj for obj in context.selected_objects if obj.type == "MESH"]
-    if context.active_object is not None and context.active_object.type == "MESH":
-        objects = list(dict.fromkeys([*objects, context.active_object]))
+
+    # Run non-mutating early validation BEFORE procedural_slot_views can touch/split shared meshes.
+    active_obj = getattr(context, "active_object", None)
+    selected_objs = list(getattr(context, "selected_objects", []))
+    if active_obj is None:
+        popup_message(["Select at least one mesh object to bake."], icon="INFO")
+        return False
+    high_to_low = bool(props.bake_make_selected_to_active)
+    early_targets = [active_obj] if high_to_low else ([o for o in selected_objs if o.type == "MESH"] or [active_obj])
+    renderable_cols = _collect_renderable_collection_ptrs(context.scene)
+    for obj in early_targets:
+        if obj.type != "MESH":
+            popup_message([f"'{obj.name}' is not a mesh."], icon="ERROR")
+            return False
+        if not any(s.material is not None for s in obj.material_slots):
+            popup_message([f"'{obj.name}' has no material assigned."], icon="ERROR")
+            return False
+        if not obj.data.uv_layers:
+            popup_message([f"'{obj.name}' has no UV map. Unwrap before baking."], icon="ERROR")
+            return False
+        if not _is_object_enabled_for_render(context.scene, obj, renderable_cols):
+            popup_message([f"'{obj.name}' is disabled in render."], icon="ERROR")
+            return False
+    if high_to_low and len([o for o in selected_objs if o.type == "MESH"]) < 2:
+        popup_message(["High-to-Low Poly requires at least 2 selected mesh objects."], icon="ERROR")
+        return False
+    if _resolve_output_dir(context, props.bake_output_dir) is None:
+        popup_message(
+            ["Save your .blend file first, or set Output Folder to an absolute path."],
+            title="Output Folder",
+            icon="ERROR",
+        )
+        return False
+
+    objects = [obj for obj in selected_objs if obj.type == "MESH"]
+    if active_obj.type == "MESH":
+        objects = list(dict.fromkeys([*objects, active_obj]))
     with procedural_slot_views(objects) as reassigned_objs:
         return (yield from _iter_pbr_bake_transaction(context, operator, reassigned_objs=reassigned_objs))
 
@@ -3145,16 +3448,19 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                     step_count += len(enabled | plan.orm_needed_keys)
                     if plan.pack_key:
                         step_count += tile_count if use_udim else 1
-                if props.bake_precache_ao_bevel:
+                if props.bake_precache_ao_bevel and not high_to_low:
                     memo = {}
                     for obj in target_objs:
+                        active_ch = _plan_active_bake_channels(object_plans[obj.name])
                         materials = {slot.material for slot in obj.material_slots if slot.material}
                         for mat in materials:
                             output = _find_active_output(mat.node_tree)
                             if output is not None:
                                 step_count += sum(
                                     bool(downstream) for _, _, downstream in
-                                    _collect_reachable_ao_group_outputs(mat.node_tree, output, ao_memo=memo)
+                                    _collect_reachable_ao_group_outputs(
+                                        mat.node_tree, output, ao_memo=memo, active_channels=active_ch
+                                    )
                                 )
                 yield step_count
 
@@ -3220,11 +3526,11 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                 else final_fp.with_name(f"{final_fp.stem}.<UDIM>{final_fp.suffix}")
                             )
                             for tnum in sorted(planned_tiles or {1001}):
-                                s_tile = staged_saved.with_name(staged_saved.name.replace(".1001.", f".{tnum}."))
-                                d_tile = final_udim.with_name(final_udim.name.replace("<UDIM>", str(tnum)))
+                                s_tile = staged_saved.with_name(_replace_udim_tile_number(staged_saved.name, tnum))
+                                d_tile = final_udim.with_name(_replace_udim_tile_number(final_udim.name, tnum))
                                 if s_tile.exists():
                                     staged_commits.append((s_tile, d_tile))
-                            final_saved = final_udim.with_name(final_udim.name.replace("<UDIM>", "1001"))
+                            final_saved = final_udim.with_name(_replace_udim_tile_number(final_udim.name, 1001))
                         else:
                             final_saved = final_fp
                             if staged_saved.exists():
@@ -3275,8 +3581,8 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                         guard.release_temp_image(im)
 
                     try:
-                        # Optional 1-pass pre-cache of AO/Bevel procedural masks (isolated per object!)
-                        if props.bake_precache_ao_bevel:
+                        # Optional 1-pass pre-cache of AO/Bevel procedural masks (isolated per object; skipped in High-to-Low)
+                        if props.bake_precache_ao_bevel and not high_to_low:
                             for label in _iter_precache_ao_bevel_masks(
                                 guard,
                                 obj,
@@ -3285,6 +3591,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                 props.bake_samples_ao,
                                 use_udim=use_udim,
                                 udim_count=tile_count,
+                                active_channels=_plan_active_bake_channels(plan),
                             ):
                                 yield _BakeStep(obj.name, label)
 
@@ -3402,7 +3709,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                     comp_arr = np.zeros((base_res, base_res, 4), dtype=np.float32)
                                     comp_arr[:, :, 3] = 1.0
                                     if col_src_1001 is not None:
-                                        c_tfp = col_src_1001.with_name(col_src_1001.name.replace(".1001.", f".{tnum}."))
+                                        c_tfp = col_src_1001.with_name(_replace_udim_tile_number(col_src_1001.name, tnum))
                                         if c_tfp.exists():
                                             c_tim = bpy.data.images.load(str(c_tfp), check_existing=False)
                                             try:
@@ -3414,10 +3721,11 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                                     cbuf = np.empty(cw * ch_h * 4, dtype=np.float32)
                                                     c_tim.pixels.foreach_get(cbuf)
                                                     comp_arr[:, :, :3] = cbuf.reshape((ch_h, cw, 4))[:, :, :3]
+                                                    del cbuf
                                             finally:
                                                 bpy.data.images.remove(c_tim, do_unlink=True)
                                     if alp_src_1001 is not None:
-                                        a_tfp = alp_src_1001.with_name(alp_src_1001.name.replace(".1001.", f".{tnum}."))
+                                        a_tfp = alp_src_1001.with_name(_replace_udim_tile_number(alp_src_1001.name, tnum))
                                         if a_tfp.exists():
                                             a_tim = bpy.data.images.load(str(a_tfp), check_existing=False)
                                             try:
@@ -3430,6 +3738,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                                     comp_arr[:, :, 3] = np.clip(
                                                         _resample_channel(alpha_2d, base_res, base_res), 0.0, 1.0
                                                     )
+                                                    del alpha_2d, abuf
                                             finally:
                                                 bpy.data.images.remove(a_tim, do_unlink=True)
 
@@ -3445,7 +3754,8 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                     )
                                     guard.temp_images.append(rgba_tile)
                                     rgba_tile.pixels.foreach_set(comp_arr.ravel())
-                                    tile_out = c_udim_base.with_name(c_udim_base.name.replace("<UDIM>", str(tnum)))
+                                    del comp_arr
+                                    tile_out = c_udim_base.with_name(_replace_udim_tile_number(c_udim_base.name, tnum))
                                     saved_tile, _ = _stage_and_queue(
                                         rgba_tile, tile_out, fmt, False, False, False, has_alpha=True
                                     )
@@ -3464,6 +3774,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                 alp_im.pixels.foreach_get(abuf)
                                 alpha_2d = abuf.reshape((base_res, base_res, 4))[:, :, 0]
                                 comp_arr[:, :, 3] = np.clip(alpha_2d, 0.0, 1.0)
+                                del alpha_2d, abuf
                                 _release_if_safe(col_im)
                                 baked_maps.pop("Color", None)
                                 if "Alpha" not in orm_needed_keys:
@@ -3482,6 +3793,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                 )
                                 guard.temp_images.append(rgba_col_im)
                                 rgba_col_im.pixels.foreach_set(cbuf)
+                                del comp_arr, cbuf
                                 final_fp, staged_fp = _stage_and_queue(
                                     rgba_col_im, col_out_fp, fmt, False, False, False, has_alpha=True
                                 )
@@ -3674,7 +3986,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                         src_1001 = (staged_files.get(mkey) or orm_internal_files.get(mkey)) if mkey else None
                                         if src_1001 is None:
                                             continue
-                                        tile_src_fp = src_1001.with_name(src_1001.name.replace(".1001.", f".{tnum}."))
+                                        tile_src_fp = src_1001.with_name(_replace_udim_tile_number(src_1001.name, tnum))
                                         if not tile_src_fp.exists():
                                             continue
                                         vals = tile_gray_cache.get(tile_src_fp)
@@ -3687,16 +3999,19 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                                     sbuf = np.empty(sw * sh * 4, dtype=np.float32)
                                                     ch_im.pixels.foreach_get(sbuf)
                                                     gray_2d = sbuf.reshape((sh, sw, 4))[:, :, 0]
-                                                    vals = _resample_channel(gray_2d, pack_res, pack_res)
+                                                    vals = _resample_channel(gray_2d, pack_res, pack_res).copy()
+                                                    del gray_2d, sbuf
                                                     tile_gray_cache[tile_src_fp] = vals
                                             finally:
                                                 bpy.data.images.remove(ch_im, do_unlink=True)
                                         if vals is None:
                                             continue
                                         if ch == "smoothness":
-                                            vals = np.clip(1.0 - vals, 0.0, 1.0)
-                                        orm_arr[:, :, idx] = vals
+                                            orm_arr[:, :, idx] = np.clip(1.0 - vals, 0.0, 1.0)
+                                        else:
+                                            orm_arr[:, :, idx] = vals
                                     tile_gray_cache.clear()
+                                    vals = None
 
                                     orm_tile_img = _create_bake_image(
                                         f"{obj.name}_{pack_res}px_{pack_key}.{tnum}",
@@ -3710,6 +4025,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                     )
                                     guard.temp_images.append(orm_tile_img)
                                     orm_tile_img.pixels.foreach_set(orm_arr.ravel())
+                                    del orm_arr
                                     tile_out = p_base.with_name(f"{p_base.stem}.{tnum}{p_base.suffix}")
                                     saved_tile, _ = _stage_and_queue(
                                         orm_tile_img, tile_out, fmt, True, False, False, has_alpha=pack_has_alpha
@@ -3734,8 +4050,10 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                     gray_2d = sbuf.reshape((sh, sw, 4))[:, :, 0]
                                     vals = _resample_channel(gray_2d, pack_res, pack_res)
                                     if ch == "smoothness":
-                                        vals = np.clip(1.0 - vals, 0.0, 1.0)
-                                    orm_arr[:, :, idx] = vals
+                                        orm_arr[:, :, idx] = np.clip(1.0 - vals, 0.0, 1.0)
+                                    else:
+                                        orm_arr[:, :, idx] = vals
+                                    del vals, gray_2d, sbuf
 
                                 for _rem_im in list(baked_maps.values()):
                                     _release_if_safe(_rem_im)
@@ -3754,6 +4072,7 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                                 )
                                 guard.temp_images.append(orm_img)
                                 orm_img.pixels.foreach_set(orm_arr.ravel())
+                                del orm_arr
                                 orm_fp, _ = _stage_and_queue(
                                     orm_img, p_base, fmt, True, False, False, has_alpha=pack_has_alpha
                                 )
@@ -3774,7 +4093,10 @@ def _iter_pbr_bake_transaction(context, operator=None, *, reassigned_objs=None):
                 # Atomic commit: publish all staged outputs ONLY after every object succeeded, and copy
                 # Reuse Image work buffers back BEFORE _BakeStateGuard.__exit__ frees temp_images.
                 yield _BAKE_READY
-                publication.enter_context(_rollback_baked_assignments(auto_assign_queue))
+                publication.enter_context(
+                    _rollback_baked_assignments(auto_assign_queue, temp_slot_swaps=guard.temp_slot_swaps)
+                )
+                publication.enter_context(_rollback_reuse_images(reuse_commit_updates))
                 publication.enter_context(_published_bake_files(staged_commits))
                 for r_im, w_im, t_cs, r_fp, is_tiled in reuse_commit_updates:
                     was_packed = bool(
@@ -3866,7 +4188,7 @@ def _load_baked_image_from_disk(
     tile_count = max(1, int(udim_count)) if want_tiled else 1
     accepted_fps = {norm_fp}
     if want_tiled:
-        accepted_fps.add(os.path.normcase(os.path.abspath(str(fp.with_name(fp.name.replace(".1001.", ".<UDIM>."))))))
+        accepted_fps.add(os.path.normcase(os.path.abspath(str(fp.with_name(_replace_udim_tile_number(fp.name, "<UDIM>"))))))
     expected_tiles = {1001 + i for i in range(tile_count)} if want_tiled else set()
     for existing in bpy.data.images:
         if not existing.get("bp_baked_disk_image"):
@@ -4266,7 +4588,10 @@ def _assign_baked_material(
     return baked_mat
 
 
-def get_baked_toggle_status(obj: bpy.types.Object | None) -> tuple[bool, bool]:
+def get_baked_toggle_status(
+    obj: bpy.types.Object | None,
+    context: bpy.types.Context | None = None,
+) -> tuple[bool, bool]:
     """Return `(can_toggle, is_currently_baked)` for `obj`'s active material slot without mutating state."""
     if obj is None or getattr(obj, "type", None) != "MESH" or not obj.material_slots:
         return (False, False)
@@ -4274,7 +4599,8 @@ def get_baked_toggle_status(obj: bpy.types.Object | None) -> tuple[bool, bool]:
 
     if obj.get("bp_consolidated_baked"):
         return (True, True)
-    if matching_consolidated_material(obj) is not None:
+    props = get_scene_props(context) if context is not None else get_scene_props()
+    if (props is None or props.bake_consolidate_slots) and matching_consolidated_material(obj) is not None:
         return (True, False)
     slot_idx = obj.active_material_index
     if slot_idx < 0 or slot_idx >= len(obj.material_slots):
@@ -4389,9 +4715,35 @@ def toggle_baked_material(context: bpy.types.Context, obj: bpy.types.Object, ope
     return True
 
 
+_RES_CACHE: dict[tuple, int] = {}
+
+
+def invalidate_resolution_cache() -> None:
+    _RES_CACHE.clear()
+
+
 def _recommended_resolution(obj: bpy.types.Object, texel_density: int) -> int:
-    """Choose a power-of-two resolution from world surface area and UV utilization."""
+    """Choose a power-of-two resolution from world surface area and UV utilization (cached across UI redraws)."""
+    from .shader_stats import mesh_geom_epoch
+
     mesh = obj.data
+    uv_active = mesh.uv_layers.active
+    scale = obj.matrix_world.to_scale()
+    cache_key = (
+        mesh.as_pointer(),
+        len(mesh.vertices),
+        len(mesh.edges),
+        len(mesh.polygons),
+        len(mesh.loops),
+        uv_active.name if uv_active is not None else "",
+        (round(float(scale.x), 4), round(float(scale.y), 4), round(float(scale.z), 4)),
+        int(texel_density),
+        mesh_geom_epoch(),
+    )
+    cached = _RES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
@@ -4416,7 +4768,11 @@ def _recommended_resolution(obj: bpy.types.Object, texel_density: int) -> int:
     uv_eff = min(1.0, uv_area) if uv_area > 1e-6 else 1.0
     target_px = np.sqrt(total_area / uv_eff) * texel_density
     choices = (256, 512, 1024, 2048, 4096, 8192)
-    return min(choices, key=lambda size: abs(size - target_px))
+    result = min(choices, key=lambda size: abs(size - target_px))
+    if len(_RES_CACHE) >= 128:
+        _RES_CACHE.clear()
+    _RES_CACHE[cache_key] = result
+    return result
 
 
 def auto_optimize_resolution(context: bpy.types.Context, obj: bpy.types.Object) -> int:
@@ -4893,10 +5249,15 @@ def _collect_material_udim_tiles(
         v_min = np.minimum.reduceat(v_sub, offsets)
         v_max = np.maximum.reduceat(v_sub, offsets)
 
-    if float(u_min.min()) < -0.1 or float(v_min.min()) < -0.1 or float(u_max.max()) > 10.1:
+    if (
+        float(u_min.min()) < -0.1
+        or float(v_min.min()) < -0.1
+        or float(u_max.max()) > 10.1
+        or float(v_max.max()) > 899.9
+    ):
         return (None, "Smart Cache does not support UV coordinates outside valid UDIM bounds.")
 
-    tu_min = np.maximum(0, np.floor(u_min + 1e-5).astype(np.int32))
+    tu_min = np.minimum(9, np.maximum(0, np.floor(u_min + 1e-5).astype(np.int32)))
     tu_max = np.maximum(tu_min, np.minimum(9, np.floor(u_max - 1e-5).astype(np.int32)))
     tv_min = np.maximum(0, np.floor(v_min + 1e-5).astype(np.int32))
     tv_max = np.maximum(tv_min, np.floor(v_max - 1e-5).astype(np.int32))
@@ -4927,14 +5288,23 @@ def cache_selected_node(
 ) -> bool:
     """Bake selected procedural node outputs into a packed, reversible texture cache group."""
     from .cache_management import constant_output, resolve_constant_vector_or_color, upstream_signature, uv_signature
+    from .context_utils import is_id_editable
     from .node_viewer import restore_all_solo_previews
 
     restore_all_solo_previews()
     obj = getattr(context, "active_object", None)
     mat = obj.active_material if obj else None
-    tree = _tree or get_edit_node_tree(context)
+    tree = _tree or get_edit_node_tree(context, allow_linked=True)
     props = get_scene_props(context)
-    if obj is None or obj.type != "MESH" or mat is None or mat.node_tree is None or tree is None or not obj.data.uv_layers:
+    if (
+        obj is None
+        or obj.type != "MESH"
+        or mat is None
+        or not is_id_editable(mat)
+        or mat.node_tree is None
+        or tree is None
+        or not obj.data.uv_layers
+    ):
         popup_message(["Select a UV-unwrapped mesh with a material and an active node."], icon="INFO")
         return False
 
@@ -4968,6 +5338,11 @@ def cache_selected_node(
         popup_message([msg], title="Smart Cache", icon="ERROR")
         return False
 
+    if obj.mode == "EDIT":
+        try:
+            obj.update_from_editmode()
+        except RuntimeError:
+            pass
     cache_tiles, tile_err = _collect_material_udim_tiles(obj, mat)
     if tile_err:
         if operator is not None:
@@ -4977,14 +5352,48 @@ def cache_selected_node(
     use_udim_cache = any(t != 1001 for t in (cache_tiles or ()))
 
     orig_target_name = target_node.name
+    cloned_group_rollbacks: list[tuple[bpy.types.Node, bpy.types.NodeTree, bpy.types.NodeTree]] = []
+    orig_chain_snapshot = list(chain) if chain else []
+
+    def _rollback_cloned_groups() -> None:
+        if not cloned_group_rollbacks:
+            return
+        for g_node, orig_nt, cloned_nt in reversed(cloned_group_rollbacks):
+            try:
+                g_node.node_tree = orig_nt
+            except (ReferenceError, RuntimeError):
+                pass
+        for _g_node, _orig_nt, cloned_nt in reversed(cloned_group_rollbacks):
+            try:
+                if cloned_nt.name in bpy.data.node_groups and count_real_node_group_users(cloned_nt) == 0:
+                    cloned_nt.use_fake_user = False
+                    bpy.data.node_groups.remove(cloned_nt, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
+        space = getattr(context, "space_data", None)
+        if (
+            space is not None
+            and getattr(space, "type", "") == "NODE_EDITOR"
+            and len(getattr(space, "path", ())) >= 2
+            and space.path[0].node_tree == mat.node_tree
+        ):
+            try:
+                space.path.start(mat.node_tree)
+                for _pt, gn in orig_chain_snapshot:
+                    space.path.append(gn.node_tree, node=gn)
+            except (ReferenceError, RuntimeError):
+                pass
+        cloned_group_rollbacks.clear()
+
     if chain and _chain is None:
         cloned_any = False
         for idx in range(len(chain)):
             _pt, g_node = chain[idx]
             cur_sub_nt = g_node.node_tree
-            if cur_sub_nt is not None and cur_sub_nt.users > 1:
+            if cur_sub_nt is not None and (cur_sub_nt.users > 1 or cur_sub_nt.library is not None):
                 cloned_nt = cur_sub_nt.copy()
                 g_node.node_tree = cloned_nt
+                cloned_group_rollbacks.append((g_node, cur_sub_nt, cloned_nt))
                 cloned_any = True
                 if idx + 1 < len(chain):
                     _old_pt, next_gn = chain[idx + 1]
@@ -4995,11 +5404,13 @@ def cache_selected_node(
                             None,
                         )
                     if rebound is None:
+                        _rollback_cloned_groups()
                         return False
                     chain[idx + 1] = (cloned_nt, rebound)
         tree = chain[-1][1].node_tree
         target_node = tree.nodes.get(orig_target_name)
         if target_node is None:
+            _rollback_cloned_groups()
             return False
         linked_outs = [(out_idx, out) for out_idx, out in enumerate(target_node.outputs) if out.is_linked]
         if cloned_any:
@@ -5237,6 +5648,7 @@ def cache_selected_node(
                     bpy.data.images.remove(im, do_unlink=True)
                 except RuntimeError:
                     pass
+        _rollback_cloned_groups()
         if operator is not None:
             operator.report({"ERROR"}, f"Smart Cache bake failed: {exc}")
         return False

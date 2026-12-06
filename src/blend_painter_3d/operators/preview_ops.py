@@ -81,9 +81,15 @@ class BP_OT_SoloNode(Operator):
 
     def invoke(self, context, event):
         node = None
-        if event.type == "LEFTMOUSE" and event.ctrl and event.alt:
+        if event.type in {"LEFTMOUSE", "RIGHTMOUSE", "MIDDLEMOUSE"}:
             area = context.area
-            if area is None or area.type != "NODE_EDITOR" or area.ui_type != "ShaderNodeTree":
+            space = getattr(context, "space_data", None)
+            if (
+                area is None
+                or area.type != "NODE_EDITOR"
+                or area.ui_type != "ShaderNodeTree"
+                or (space is not None and getattr(space, "shader_type", "OBJECT") != "OBJECT")
+            ):
                 return {"PASS_THROUGH"}
             if not bpy.ops.node.select.poll():
                 return {"PASS_THROUGH"}

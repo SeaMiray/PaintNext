@@ -101,7 +101,7 @@ def set_wear_dirt_default_ao_image(
     orig_ng = node.node_tree
     duplicated_ng: bpy.types.NodeTree | None = None
     ng = orig_ng
-    if count_real_node_group_users(orig_ng) > 1:
+    if count_real_node_group_users(orig_ng) > 1 or orig_ng.library is not None:
         ng = make_single_user_group(node)
         if ng != orig_ng:
             duplicated_ng = ng
@@ -1046,6 +1046,11 @@ def bake_short_ao(
         if not baker._is_object_enabled_for_render(context.scene, obj, renderable_cols):
             errors.append(f"'{obj.name}' is disabled in render.")
             continue
+        if obj.mode == "EDIT":
+            try:
+                obj.update_from_editmode()
+            except RuntimeError:
+                pass
         tiles, err = baker._collect_material_udim_tiles(obj, None)
         if err or not tiles:
             msg = (err or "Invalid UV coordinates for UDIM tiles.").replace("Smart Cache", "Short AO Bake")

@@ -162,15 +162,18 @@ def find_2d_crossings(pts_3d: list[Vector], closed: bool = True) -> list[tuple[i
         segs.append((min_x, max_x, min_y, max_y, pad, i, a0, a1))
 
     segs.sort(key=lambda item: item[0])
+    max_pad = max((s[4] for s in segs), default=0.0)
     hits_set: set[tuple[int, int]] = set()
     m = len(segs)
     for idx_a in range(m):
         _ax0, ax1, ay0, ay1, apad, i, a0, a1 = segs[idx_a]
         for idx_b in range(idx_a + 1, m):
             bx0, _bx1, by0, by1, bpad, j, b0, b1 = segs[idx_b]
+            if bx0 > ax1 + max_pad:
+                break
             pad = max(apad, bpad)
             if bx0 > ax1 + pad:
-                break
+                continue
             if ay1 + pad < by0 or by1 + pad < ay0:
                 continue
             lo, p_lo0, p_lo1, hi, p_hi0, p_hi1 = (
@@ -554,14 +557,23 @@ def _build_closed_loop_spans(
 
         da = a1 - a0
         db = b1 - b0
+        mid_pt = (orig_positions[v_slice[0]] + orig_positions[v_slice[-1]]) * 0.5
+        chord_len = (orig_positions[v_slice[-1]] - orig_positions[v_slice[0]]).length
+        ref_scale = max(chord_len, da.length, db.length, 1e-4)
         ix_pt = None
         if da.length > _EPS and db.length > _EPS and da.normalized().cross(db.normalized()).length > 1e-3:
             res = intersect_line_line(a0, a1, b0, b1)
             if res is not None:
                 ix_a, ix_b = res
-                ix_pt = (ix_a + ix_b) * 0.5
+                cand_pt = (ix_a + ix_b) * 0.5
+                if (
+                    all(math.isfinite(c) for c in cand_pt)
+                    and (ix_a - ix_b).length <= ref_scale * 2.0 + 0.05
+                    and (cand_pt - mid_pt).length <= ref_scale * 25.0
+                ):
+                    ix_pt = cand_pt
         if ix_pt is None:
-            ix_pt = (orig_positions[v_slice[0]] + orig_positions[v_slice[-1]]) * 0.5
+            ix_pt = mid_pt
 
         node_points.append(ix_pt)
 
@@ -1033,6 +1045,8 @@ def apply_session(
     use_alt_axis: bool = False,
 ) -> int:
     """Restore previously dirtied coordinates and apply smooth untangled corner bevels for the given parameters."""
+    if not getattr(session.bm, "is_valid", False):
+        return 0
     bm_verts = session.bm.verts
     bm_verts.ensure_lookup_table()
     vert_count = len(bm_verts)
@@ -1096,9 +1110,10 @@ def apply_session(
             inner_end = count if sp.is_closed_corner else count - 1
             for k in range(inner_start, inner_end):
                 vi = sp.vert_indices[k]
-                bm_verts[vi].co = corner_pt.copy()
-                session.dirty_verts.add(vi)
-                updated += 1
+                if 0 <= vi < vert_count:
+                    bm_verts[vi].co = corner_pt.copy()
+                    session.dirty_verts.add(vi)
+                    updated += 1
             continue
 
         if sp.is_corner_mode and sp.c0 is not None and sp.c1 is not None:
@@ -1112,9 +1127,10 @@ def apply_session(
                 sampled = _sample_bezier_arclen(p0, p1, p2, p3, count, slide=slide)
                 for k in range(count):
                     vi = sp.vert_indices[k]
-                    bm_verts[vi].co = sampled[k]
-                    session.dirty_verts.add(vi)
-                    updated += 1
+                    if 0 <= vi < vert_count:
+                        bm_verts[vi].co = sampled[k]
+                        session.dirty_verts.add(vi)
+                        updated += 1
             else:
                 # Open corner chain: v[0] and v[-1] are fixed outer rail anchors, while
                 # v[1]..v[-2] form the bevel curve from tangent p0 to tangent p3.
@@ -1122,9 +1138,10 @@ def apply_session(
                 sampled = _sample_bezier_arclen(p0, p1, p2, p3, inner_count, slide=slide)
                 for k in range(inner_count):
                     vi = sp.vert_indices[k + 1]
-                    bm_verts[vi].co = sampled[k]
-                    session.dirty_verts.add(vi)
-                    updated += 1
+                    if 0 <= vi < vert_count:
+                        bm_verts[vi].co = sampled[k]
+                        session.dirty_verts.add(vi)
+                        updated += 1
         else:
             p0 = sp.p_start
             p3 = sp.p_end
@@ -1137,15 +1154,19 @@ def apply_session(
             sampled = _sample_bezier_arclen(p0, p1, p2, p3, count, slide=slide)
             for k in range(1, count - 1):
                 vi = sp.vert_indices[k]
-                bm_verts[vi].co = sampled[k]
-                session.dirty_verts.add(vi)
-                updated += 1
+                if 0 <= vi < vert_count:
+                    bm_verts[vi].co = sampled[k]
+                    session.dirty_verts.add(vi)
+                    updated += 1
 
     return updated
 
 
 def restore_session(session: BevelRepairSession) -> None:
     """Restore every vertex dirtied during the session to its initial pre-operator coordinates."""
+    if not getattr(session.bm, "is_valid", False):
+        session.dirty_verts.clear()
+        return
     bm_verts = session.bm.verts
     bm_verts.ensure_lookup_table()
     vert_count = len(bm_verts)
@@ -1163,6 +1184,8 @@ def finalize_merge(
     merge_dist: float = 1e-4,
 ) -> int:
     """Weld collapsed corner vertices per span when Merge Corner is active."""
+    if not getattr(session.bm, "is_valid", False):
+        return 0
     spans = session.alt_spans if (use_alt_axis and session.alt_spans) else session.spans
     session.bm.verts.ensure_lookup_table()
     # Collect BMVert objects upfront so earlier remove_doubles calls do not shift indices

@@ -17,6 +17,19 @@ from bpy.types import Operator
 
 from ..properties import BPIDColorItem
 
+_ACTIVE_ID_PICKERS: list["BP_OT_PickIDColor3D"] = []
+
+
+def cancel_active_id_pickers() -> None:
+    """Release cached samples and clear header text for any active 3D ID Color Picker modal."""
+    ctx = getattr(bpy, "context", None)
+    for op in list(_ACTIVE_ID_PICKERS):
+        try:
+            op.cancel(ctx)
+        except (ReferenceError, RuntimeError):
+            pass
+    _ACTIVE_ID_PICKERS.clear()
+
 
 class BP_OT_AddAttributeMask(Operator):
     """Add a compact BP Attribute Mask node pre-configured for the chosen attribute"""
@@ -44,7 +57,7 @@ class BP_OT_BakeCurvatureAttrs(Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = getattr(context, "active_object", None)
-        return obj is not None and obj.type == "MESH"
+        return obj is not None and obj.type == "MESH" and obj.data is not None and obj.data.library is None
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         from ..core import curvature
@@ -66,7 +79,13 @@ class BP_OT_HeightGradient(Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = getattr(context, "active_object", None)
-        return obj is not None and obj.type == "MESH" and obj.mode == "OBJECT"
+        return (
+            obj is not None
+            and obj.type == "MESH"
+            and obj.data is not None
+            and obj.data.library is None
+            and obj.mode == "OBJECT"
+        )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         from ..core import streaks
@@ -249,7 +268,7 @@ class BP_OT_AddIDColorMask(Operator):
 
         obj = getattr(context, "active_object", None)
         mat = get_active_material(context)
-        tree = get_edit_node_tree(context) or (mat.node_tree if mat else None)
+        tree = get_edit_node_tree(context, allow_linked=True) or (mat.node_tree if mat else None)
         active_node = tree.nodes.active if (tree is not None and id_masks.is_id_mask_node(tree.nodes.active)) else None
         return id_masks.resolve_id_image_source(obj, node=active_node, context=context)
 
@@ -675,19 +694,30 @@ class BP_OT_PickIDColor3D(Operator):
         self._mat_name = mat.name
         self._target_node_name = target_node.name if target_node is not None else ""
         self._sample_image_ptr = 0
-        if getattr(context, "area", None) is not None:
-            context.area.header_text_set("ID Color Picker: Left-Click mesh to add color | Right-Click / Esc to finish")
+        self._area = getattr(context, "area", None)
+        if self._area is not None:
+            self._area.header_text_set("ID Color Picker: Left-Click mesh to add color | Right-Click / Esc to finish")
+        if self not in _ACTIVE_ID_PICKERS:
+            _ACTIVE_ID_PICKERS.append(self)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
     def cancel(self, context: bpy.types.Context) -> None:
         from ..core import id_masks
 
-        if self._sample_image_ptr:
+        if self in _ACTIVE_ID_PICKERS:
+            _ACTIVE_ID_PICKERS.remove(self)
+        if getattr(self, "_sample_image_ptr", 0):
             id_masks.release_id_color_samples(self._sample_image_ptr)
             self._sample_image_ptr = 0
-        if getattr(context, "area", None) is not None:
-            context.area.header_text_set(None)
+        saved_area = getattr(self, "_area", None)
+        self._area = None
+        for area in (saved_area, getattr(context, "area", None) if context is not None else None):
+            if area is not None:
+                try:
+                    area.header_text_set(None)
+                except (ReferenceError, RuntimeError):
+                    pass
 
     def modal(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         from ..core import id_masks
@@ -896,8 +926,7 @@ class BP_OT_LiveCurvatureModifier(Operator):
     def execute(self, context):
         from ..core.curvature import add_live_curvature
 
-        add_live_curvature(context.active_object)
-        return {"FINISHED"}
+        return {"FINISHED"} if add_live_curvature(context.active_object) is not None else {"CANCELLED"}
 
 
 class BP_OT_ApplyLiveCurvature(Operator):

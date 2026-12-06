@@ -184,9 +184,22 @@ def _upgrade_normal_blending(nt):
         _enable_rnm(nt, gin, geom, blend)
 
 
-def _build_layer_tree(name: str, full: bool) -> bpy.types.ShaderNodeTree:
+def _find_existing_shader_group(name: str, prop_key: str | None = None, prop_val=None) -> bpy.types.ShaderNodeTree | None:
     existing = bpy.data.node_groups.get(name)
-    if existing is not None:
+    if existing is not None and existing.bl_idname == "ShaderNodeTree":
+        return existing
+    if existing is not None and prop_key is not None:
+        for ng in bpy.data.node_groups:
+            if ng.bl_idname == "ShaderNodeTree" and ng.get(prop_key) == prop_val and (
+                ng.name == name or ng.name.startswith(f"{name}.")
+            ):
+                return ng
+    return None
+
+
+def _build_layer_tree(name: str, full: bool) -> bpy.types.ShaderNodeTree:
+    existing = _find_existing_shader_group(name, "bp_is_layer", True)
+    if existing is not None and bool(existing.get("bp_is_full")) == bool(full):
         return existing
 
     nt = bpy.data.node_groups.new(name, "ShaderNodeTree")
@@ -317,8 +330,8 @@ def _build_layer_tree(name: str, full: bool) -> bpy.types.ShaderNodeTree:
 
 
 def _build_mix_layers_tree(name: str, full: bool) -> bpy.types.ShaderNodeTree:
-    existing = bpy.data.node_groups.get(name)
-    if existing is not None:
+    existing = _find_existing_shader_group(name, "bp_is_mix_layers", True)
+    if existing is not None and bool(existing.get("bp_is_full")) == bool(full):
         if existing.library is None:
             _upgrade_normal_blending(existing)
         return existing
@@ -444,7 +457,7 @@ def build_bp_mix_layers(full: bool = False) -> bpy.types.ShaderNodeTree:
 
 def build_bp_height_stack(slot_count: int = 4) -> bpy.types.ShaderNodeTree:
     name = "BP Height Stack" if slot_count == 4 else f"BP Height Stack ({slot_count})"
-    existing = bpy.data.node_groups.get(name)
+    existing = _find_existing_shader_group(name, "bp_is_height_stack", True)
     if existing is not None:
         return existing
 
@@ -649,10 +662,19 @@ def resize_dynamic_mixer(group_node: bpy.types.Node, delta: int) -> bool:
     if new_slots == current_slots:
         return False
 
-    # If multiple ShaderNodeGroup nodes share this tree, split to single-user first
-    if count_real_node_group_users(nt) > 1:
+    # If multiple ShaderNodeGroup nodes share this tree or it is linked, split to single-user first
+    if count_real_node_group_users(nt) > 1 or nt.library is not None:
         nt = nt.copy()
         group_node.node_tree = nt
+
+    saved_iface_defaults: dict[str, object] = {}
+    for it in nt.interface.items_tree:
+        if getattr(it, "item_type", "") == "SOCKET" and it.in_out == "INPUT" and hasattr(it, "default_value"):
+            try:
+                val = it.default_value
+                saved_iface_defaults[it.name] = tuple(val) if hasattr(val, "__len__") and not isinstance(val, str) else val
+            except (TypeError, AttributeError):
+                pass
 
     parent_tree = group_node.id_data
     saved_in_values: dict[str, object] = {}
@@ -682,6 +704,13 @@ def resize_dynamic_mixer(group_node: bpy.types.Node, delta: int) -> bool:
     else:
         _populate_dynamic_mixer_tree(nt, new_slots)
 
+    for it in nt.interface.items_tree:
+        if getattr(it, "item_type", "") == "SOCKET" and it.in_out == "INPUT" and it.name in saved_iface_defaults:
+            try:
+                it.default_value = saved_iface_defaults[it.name]
+            except (TypeError, AttributeError, ValueError):
+                pass
+
     for sname, val in saved_in_values.items():
         if sname in group_node.inputs:
             try:
@@ -705,7 +734,7 @@ def resize_dynamic_mixer(group_node: bpy.types.Node, delta: int) -> bool:
 
 def build_bp_mask_adjust() -> bpy.types.ShaderNodeTree:
     name = "BP Mask Adjust"
-    existing = bpy.data.node_groups.get(name)
+    existing = _find_existing_shader_group(name, "bp_is_mask_adjust", True)
     if existing is not None:
         return existing
 
@@ -783,7 +812,7 @@ def build_bp_mask_adjust() -> bpy.types.ShaderNodeTree:
 def build_attribute_mask_tree(attribute_name: str) -> bpy.types.ShaderNodeTree:
     """Create or reuse a compact single-node attribute reader + adjuster."""
     group_name = f"BP Attr: {attribute_name}"
-    existing = bpy.data.node_groups.get(group_name)
+    existing = _find_existing_shader_group(group_name, "bp_attribute_name", attribute_name)
     if existing is not None:
         return existing
 

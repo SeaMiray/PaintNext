@@ -128,6 +128,10 @@ def extract_id_palette(
     if flat.shape[0] == 0:
         return []
 
+    flat = flat[np.all(np.isfinite(flat), axis=1)]
+    if flat.shape[0] == 0:
+        return []
+
     opaque = flat[flat[:, 3] >= 0.05]
     if opaque.shape[0] > 0:
         flat = opaque
@@ -434,7 +438,7 @@ def set_id_mask_default_image(
     orig_ng = node.node_tree
     duplicated_ng: bpy.types.NodeTree | None = None
     ng = orig_ng
-    if count_real_node_group_users(orig_ng) > 1:
+    if count_real_node_group_users(orig_ng) > 1 or orig_ng.library is not None:
         ng = make_single_user_group(node)
         if ng != orig_ng:
             duplicated_ng = ng
@@ -1629,7 +1633,7 @@ def add_id_mask_color(
     if not is_id_mask_node(node):
         return None
     ng = node.node_tree
-    if count_real_node_group_users(ng) > 1:
+    if count_real_node_group_users(ng) > 1 or ng.library is not None:
         ng = make_single_user_group(node)
     if ng is None:
         return None
@@ -1698,7 +1702,7 @@ def remove_last_id_mask_color(node: bpy.types.Node | None) -> bool:
     slots = list_id_mask_color_slots(ng)
     if len(slots) <= 1:
         return False
-    if count_real_node_group_users(ng) > 1:
+    if count_real_node_group_users(ng) > 1 or ng.library is not None:
         ng = make_single_user_group(node)
     if ng is None:
         return False

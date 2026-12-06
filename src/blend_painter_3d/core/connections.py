@@ -512,11 +512,12 @@ def smart_auto_connect(
         elif is_bsdf and _is_layer_like(src):
             if connect_to_bsdf(node_tree, src, target, _skip_cycle_check=True) > 0:
                 connected_any = True
-        mask_out = src.outputs.get("Mask") or src.outputs.get("Result") or src.outputs.get("Fac")
-        if "Mask" in target.inputs and not target.inputs["Mask"].is_linked and mask_out is not None:
-            node_tree.links.new(mask_out, target.inputs["Mask"])
-            connected_any = True
-        elif "Normal" in target.inputs and "Normal" in src.outputs and not target.inputs["Normal"].is_linked:
-            link_sockets(node_tree, src, "Normal", target, "Normal")
-            connected_any = True
+        else:
+            mask_out = src.outputs.get("Mask") or src.outputs.get("Result") or src.outputs.get("Fac")
+            if "Mask" in target.inputs and not target.inputs["Mask"].is_linked and mask_out is not None:
+                node_tree.links.new(mask_out, target.inputs["Mask"])
+                connected_any = True
+            elif "Normal" in target.inputs and "Normal" in src.outputs and not target.inputs["Normal"].is_linked:
+                link_sockets(node_tree, src, "Normal", target, "Normal")
+                connected_any = True
     return connected_any

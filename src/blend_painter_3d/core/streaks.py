@@ -95,9 +95,38 @@ def generate_streaks_attributes(
     angle_threshold: float = 0.6981317,
 ) -> tuple[int, int]:
     """Compute bp_vertical_gradient (loop float) & bp_no_covered (vert int) consistently in world space."""
-    if obj.mode != "OBJECT":
-        bpy.ops.object.mode_set(mode="OBJECT")
+    if obj is None or obj.type != "MESH" or obj.data is None or obj.data.library is not None:
+        return 0, 0
+    prev_mode = obj.mode
+    if prev_mode != "OBJECT":
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except RuntimeError:
+            return 0, 0
 
+    try:
+        return _generate_streaks_attributes_object_mode(
+            context,
+            obj,
+            auto_mid=auto_mid,
+            max_ray_distance=max_ray_distance,
+            angle_threshold=angle_threshold,
+        )
+    finally:
+        if prev_mode != "OBJECT" and obj.name in bpy.data.objects and obj.mode != prev_mode:
+            try:
+                bpy.ops.object.mode_set(mode=prev_mode)
+            except RuntimeError:
+                pass
+
+
+def _generate_streaks_attributes_object_mode(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    auto_mid: bool = False,
+    max_ray_distance: float = 2.0,
+    angle_threshold: float = 0.6981317,
+) -> tuple[int, int]:
     mesh = obj.data
     n_verts = len(mesh.vertices)
     n_loops = len(mesh.loops)

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 
@@ -14,6 +15,21 @@ from .context_utils import deselect_nodes, ensure_material_node_tree, get_edit_n
 from .node_builders import upgrade_layer_to_2_layers
 
 _LAYER_ITEMS = []
+_LAYER_CACHE_DIR: str | None = None
+_LAYER_CACHE_MTIME_NS: int = -1
+_LAYER_CACHE_ENTRIES: list = []
+_LAYER_CACHE_GEN: int = 0
+_LAYER_ITEMS_KEY: tuple[int, str, str] | None = None
+
+
+def invalidate_layer_preset_cache() -> None:
+    global _LAYER_CACHE_DIR, _LAYER_CACHE_MTIME_NS, _LAYER_CACHE_GEN, _LAYER_ITEMS_KEY
+    _LAYER_CACHE_DIR = None
+    _LAYER_CACHE_MTIME_NS = -1
+    _LAYER_CACHE_ENTRIES.clear()
+    _LAYER_ITEMS.clear()
+    _LAYER_CACHE_GEN += 1
+    _LAYER_ITEMS_KEY = None
 
 _IFACE_SOCKET_TYPES = {
     "VALUE": "NodeSocketFloat",
@@ -70,17 +86,46 @@ def _directory(context, create=False):
     return path
 
 
-def list_layer_presets(context):
+def list_layer_presets(context, *, force: bool = False):
+    global _LAYER_CACHE_DIR, _LAYER_CACHE_MTIME_NS, _LAYER_CACHE_GEN, _LAYER_ITEMS_KEY
     directory = _directory(context)
+    dir_str = str(directory)
+    try:
+        dir_mtime = os.stat(directory).st_mtime_ns
+    except OSError:
+        if _LAYER_CACHE_DIR != dir_str or _LAYER_CACHE_ENTRIES:
+            _LAYER_CACHE_DIR = dir_str
+            _LAYER_CACHE_MTIME_NS = -1
+            _LAYER_CACHE_ENTRIES.clear()
+            _LAYER_CACHE_GEN += 1
+            _LAYER_ITEMS_KEY = None
+        return []
+
+    if not force and _LAYER_CACHE_DIR == dir_str and _LAYER_CACHE_MTIME_NS == dir_mtime:
+        return list(_LAYER_CACHE_ENTRIES)
+
+    json_entries: list[tuple[str, Path]] = []
+    blend_stems: set[str] = set()
+    try:
+        with os.scandir(directory) as it:
+            for de in it:
+                name = de.name
+                if name.endswith(".json"):
+                    json_entries.append((name[:-5], Path(de.path)))
+                elif name.endswith(".blend"):
+                    blend_stems.add(name[:-6])
+    except OSError:
+        return []
+
     result = []
-    for path in sorted(directory.glob("*.json")):
-        blend = path.with_suffix(".blend")
-        if not blend.is_file():
+    for stem, path in sorted(json_entries):
+        if stem not in blend_stems:
             continue
+        blend = path.with_suffix(".blend")
         try:
             metadata = json.loads(path.read_text(encoding="utf-8"))
             result.append(user_materials.UserMaterialEntry(
-                slug=path.stem, name=metadata["name"], category="LAYER_PRESETS",
+                slug=stem, name=metadata["name"], category="LAYER_PRESETS",
                 tags=tuple(metadata.get("tags", ())), datablock_name=metadata["datablock_name"],
                 blend_path=blend, meta_path=path, thumb_path=path.with_suffix(".png"),
                 has_alpha=bool(metadata.get("has_alpha")), node_count=int(metadata.get("node_count", 0)),
@@ -88,22 +133,36 @@ def list_layer_presets(context):
             ))
         except (OSError, ValueError, TypeError, KeyError):
             continue
-    return sorted(result, key=lambda entry: entry.name.casefold())
+    result.sort(key=lambda entry: entry.name.casefold())
+    _LAYER_CACHE_DIR = dir_str
+    _LAYER_CACHE_MTIME_NS = dir_mtime
+    _LAYER_CACHE_ENTRIES[:] = result
+    _LAYER_CACHE_GEN += 1
+    _LAYER_ITEMS_KEY = None
+    return list(result)
 
 
 def get_layer_preset_items(_self, context):
+    global _LAYER_ITEMS_KEY
     from dataclasses import replace
 
-    query = str(getattr(_self, "user_layer_search", "") or "").casefold().split()
+    raw_query = str(getattr(_self, "user_layer_search", "") or "").casefold()
+    entries = list_layer_presets(context)
+    dir_key = _LAYER_CACHE_DIR or ""
+    cache_key = (_LAYER_CACHE_GEN, dir_key, raw_query)
+    if _LAYER_ITEMS_KEY == cache_key and _LAYER_ITEMS:
+        return _LAYER_ITEMS
+    query = raw_query.split()
     _LAYER_ITEMS[:] = [
         (entry.slug, entry.name, entry.name,
          user_materials._get_user_mat_icon_id(replace(entry, slug=f"layer_presets/{entry.slug}")),
          user_materials._stable_id_for_slug(f"layer_presets/{entry.slug}"))
-        for entry in list_layer_presets(context)
+        for entry in entries
         if all(token in " ".join((entry.name, entry.slug, *entry.tags)).casefold() for token in query)
     ]
     if not _LAYER_ITEMS:
         _LAYER_ITEMS.append(("__NONE__", "No Saved Layers", "Select a BP Layer and save it", 0, 0))
+    _LAYER_ITEMS_KEY = cache_key
     return _LAYER_ITEMS
 
 
@@ -222,7 +281,7 @@ def save_layer_preset(context, name="", *, render_thumbnail=True):
     from .node_viewer import restore_all_solo_previews
 
     restore_all_solo_previews()
-    parent = get_edit_node_tree(context)
+    parent = get_edit_node_tree(context, allow_linked=True)
     source = parent.nodes.active if parent else None
     if not is_preset_source(source):
         raise ValueError("Select a BP Layer or BP Layer Full to save")
@@ -236,6 +295,8 @@ def save_layer_preset(context, name="", *, render_thumbnail=True):
     cloned_empties = {}
     groups, objects, images = [], [], []
     preview_mat = None
+    conflicting_group = None
+    conflicting_group_name = ""
     try:
         with tempfile.TemporaryDirectory(prefix=".bp_layer_", dir=directory) as temp:
             stage = Path(temp)
@@ -270,10 +331,20 @@ def save_layer_preset(context, name="", *, render_thumbnail=True):
                 proxy.scale = scale
                 proxy["bp_preset_rel_matrix"] = [float(v) for row in rel for v in row]
             features = analyze_material_export_features(preview_mat)
+            thumb_ok = False
             if render_thumbnail:
-                user_materials.render_material_thumbnail(preview_mat, thumb, has_alpha=features.has_alpha, size=192)
+                thumb_ok = bool(
+                    user_materials.render_material_thumbnail(preview_mat, thumb, has_alpha=features.has_alpha, size=192)
+                ) and thumb.is_file()
+            if stash.name != name:
+                cand_conflict = bpy.data.node_groups.get(name)
+                if cand_conflict is not None and cand_conflict != stash and cand_conflict.library is None:
+                    conflicting_group = cand_conflict
+                    conflicting_group_name = cand_conflict.name
+                    conflicting_group.name = "#bp_save_layer_conflict_tmp"
+                    stash.name = name
             write_catalogs(directory.parent)
-            mark_asset(stash, "LAYER_PRESETS", ("BP Layer",), thumb if thumb.is_file() else final_thumb)
+            mark_asset(stash, "LAYER_PRESETS", ("BP Layer",), thumb if thumb_ok else final_thumb)
             bpy.data.libraries.write(str(blend), {stash}, fake_user=True, compress=True)
             meta.write_text(json.dumps({
                 "name": name,
@@ -282,23 +353,66 @@ def save_layer_preset(context, name="", *, render_thumbnail=True):
                 "node_count": len(stash.nodes),
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }, ensure_ascii=False, indent=2), encoding="utf-8")
-            files = (blend, meta, thumb) if render_thumbnail else (blend, meta)
+            files = (blend, meta, thumb) if thumb_ok else (blend, meta)
             _commit_staged_files_atomically([(file, directory / file.name) for file in files])
         user_materials._drop_cached_preview(f"layer_presets/{slug}")
-        return next(entry for entry in list_layer_presets(context) if entry.slug == slug)
+        invalidate_layer_preset_cache()
+        saved = next(entry for entry in list_layer_presets(context, force=True) if entry.slug == slug)
+        from ..properties import revalidate_user_asset_enums
+
+        ctx = context or getattr(bpy, "context", None)
+        for scn in bpy.data.scenes:
+            revalidate_user_asset_enums(getattr(scn, "bp_props", None), ctx)
+        return saved
     finally:
-        if preview_mat is not None:
-            bpy.data.materials.remove(preview_mat)
-        bpy.data.node_groups.remove(stash, do_unlink=True)
-        for group in groups:
-            if group.users == 0:
-                bpy.data.node_groups.remove(group, do_unlink=True)
+        from .context_utils import count_real_node_group_users
+
+        if preview_mat is not None and preview_mat.name in bpy.data.materials:
+            bpy.data.materials.remove(preview_mat, do_unlink=True)
+        if stash.name in bpy.data.node_groups:
+            bpy.data.node_groups.remove(stash, do_unlink=True)
+        if conflicting_group is not None:
+            try:
+                conflicting_group.name = conflicting_group_name
+            except (ReferenceError, RuntimeError):
+                pass
+        pending_groups = list(groups)
+        while pending_groups:
+            removed_any = False
+            remaining = []
+            for group in pending_groups:
+                try:
+                    if group.name not in bpy.data.node_groups:
+                        continue
+                    if count_real_node_group_users(group) == 0:
+                        group.use_fake_user = False
+                        bpy.data.node_groups.remove(group, do_unlink=True)
+                        removed_any = True
+                    else:
+                        remaining.append(group)
+                except (ReferenceError, RuntimeError):
+                    pass
+            if not removed_any:
+                break
+            pending_groups = remaining
         for obj in objects:
-            if obj.users == 0:
-                bpy.data.objects.remove(obj, do_unlink=True)
+            try:
+                if obj.name in bpy.data.objects:
+                    real_users = obj.users - (1 if obj.use_fake_user else 0)
+                    if real_users <= 0:
+                        obj.use_fake_user = False
+                        bpy.data.objects.remove(obj, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
         for image in images:
-            if image.users == 0:
-                bpy.data.images.remove(image, do_unlink=True)
+            try:
+                if image.name in bpy.data.images:
+                    real_users = image.users - (1 if image.use_fake_user else 0)
+                    if real_users <= 0:
+                        image.use_fake_user = False
+                        bpy.data.images.remove(image, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
 
 
 def delete_layer_preset(context, item_id):
@@ -312,16 +426,21 @@ def delete_layer_preset(context, item_id):
         except OSError:
             return False
     user_materials._drop_cached_preview(f"layer_presets/{entry.slug}")
+    invalidate_layer_preset_cache()
+    from ..properties import revalidate_user_asset_enums
+
+    ctx = context or getattr(bpy, "context", None)
+    for scn in bpy.data.scenes:
+        revalidate_user_asset_enums(getattr(scn, "bp_props", None), ctx)
     return True
 
 
 def _unpack_group(tree, node, group, label):
     """Inline `group` next to `node` inside a Frame and rewire every external link; removes `node`."""
-    from .baker import _copy_node_settings
+    from .baker import _copy_node_settings, _find_active_group_output
     from .node_builders import _node_abs_location
 
-    gin = next((n for n in group.nodes if n.type == "GROUP_INPUT"), None)
-    gout = next((n for n in group.nodes if n.type == "GROUP_OUTPUT"), None)
+    gout = _find_active_group_output(group)
     if gout is None:
         return None
     frame = tree.nodes.new("NodeFrame")
@@ -354,7 +473,7 @@ def _unpack_group(tree, node, group, label):
         elif target in copies and origin in copies:
             tree.links.new(copies[origin].outputs[list(origin.outputs).index(link.from_socket)],
                            copies[target].inputs[list(target.inputs).index(link.to_socket)]).is_muted = link.is_muted
-        elif target in copies and gin is not None and origin == gin:
+        elif target in copies and origin.type == "GROUP_INPUT":
             destination = copies[target].inputs[list(target.inputs).index(link.to_socket)]
             external = next((s for s in node.inputs if s.identifier == link.from_socket.identifier), None)
             if external is None:
@@ -379,7 +498,7 @@ def _unpack_group(tree, node, group, label):
     tree.nodes.remove(node)
     if group.users == 0:
         bpy.data.node_groups.remove(group)
-    return root
+    return root if root is not None else next(iter(copies.values()), frame)
 
 
 def load_layer_preset(context, item_id, *, unpack=False):

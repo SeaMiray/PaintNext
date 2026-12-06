@@ -322,7 +322,7 @@ def scan_user_materials(
                 tags = ()
 
             entry = UserMaterialEntry(
-                slug=str(data.get("id") or slug),
+                slug=slug,
                 name=str(data.get("name") or slug),
                 category=str(data.get("category") or "GENERAL"),
                 tags=tags,
@@ -632,7 +632,9 @@ def _create_packed_image_copy(
     safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", img.name).strip("._") or "texture"
 
     if img.source == "TILED":
-        ext = "exr" if bool(getattr(img, "is_float", False)) else "png"
+        is_float = bool(getattr(img, "is_float", False))
+        ext = "exr" if is_float else "png"
+        target_fmt = "OPEN_EXR" if is_float else "PNG"
         udim_dir = tmp_dir / f"udim_{len(temp_images)}"
         udim_dir.mkdir(parents=True, exist_ok=True)
         out_pattern = udim_dir / f"{safe_stem}.<UDIM>.{ext}"
@@ -640,7 +642,9 @@ def _create_packed_image_copy(
         try:
             if is_dirty:
                 prev_fp = img.filepath_raw
+                prev_fmt = img.file_format
                 try:
+                    img.file_format = target_fmt
                     with bpy.context.temp_override(edit_image=img):
                         bpy.ops.image.save_as(
                             save_as_render=False,
@@ -648,6 +652,7 @@ def _create_packed_image_copy(
                             filepath=str(out_pattern),
                         )
                 finally:
+                    img.file_format = prev_fmt
                     img.filepath_raw = prev_fp
             else:
                 snap_src = img.copy()
@@ -657,6 +662,7 @@ def _create_packed_image_copy(
                         raw_u = img.filepath_raw or img.filepath
                         if raw_u:
                             snap_src.filepath_raw = bpy.path.abspath(raw_u, library=img_lib)
+                    snap_src.file_format = target_fmt
                     with bpy.context.temp_override(edit_image=snap_src):
                         bpy.ops.image.save_as(
                             save_as_render=False,
@@ -982,32 +988,35 @@ def render_material_thumbnail(
             temp_objs.append(lo)
             thumb_scene.collection.objects.link(lo)
 
-        thumb_scene.render.engine = "CYCLES"
-        thumb_scene.cycles.device = "CPU"
-        thumb_scene.cycles.samples = 12
-        thumb_scene.cycles.use_denoising = False
-        thumb_scene.cycles.max_bounces = 4
-        thumb_scene.cycles.diffuse_bounces = 2
-        thumb_scene.cycles.glossy_bounces = 2
-        thumb_scene.cycles.transparent_max_bounces = 8
-        thumb_scene.render.resolution_x = size
-        thumb_scene.render.resolution_y = size
-        thumb_scene.render.resolution_percentage = 100
-        thumb_scene.render.film_transparent = not has_alpha
-        thumb_scene.render.image_settings.file_format = "PNG"
-        thumb_scene.render.image_settings.color_mode = "RGBA"
-        thumb_scene.render.filepath = str(tmp_png)
-
         try:
-            thumb_scene.view_settings.view_transform = "Standard"
-        except (TypeError, ValueError):
-            pass
-        thumb_scene.view_settings.look = "None"
-        thumb_scene.view_settings.exposure = 0.0
-        thumb_scene.view_settings.gamma = 1.0
+            thumb_scene.render.engine = "CYCLES"
+            thumb_scene.cycles.device = "CPU"
+            thumb_scene.cycles.samples = 12
+            thumb_scene.cycles.use_denoising = False
+            thumb_scene.cycles.max_bounces = 4
+            thumb_scene.cycles.diffuse_bounces = 2
+            thumb_scene.cycles.glossy_bounces = 2
+            thumb_scene.cycles.transparent_max_bounces = 8
+            thumb_scene.render.resolution_x = size
+            thumb_scene.render.resolution_y = size
+            thumb_scene.render.resolution_percentage = 100
+            thumb_scene.render.film_transparent = not has_alpha
+            thumb_scene.render.image_settings.file_format = "PNG"
+            thumb_scene.render.image_settings.color_mode = "RGBA"
+            thumb_scene.render.filepath = str(tmp_png)
 
-        with bpy.context.temp_override(scene=thumb_scene):
-            bpy.ops.render.render(write_still=True)
+            try:
+                thumb_scene.view_settings.view_transform = "Standard"
+            except (TypeError, ValueError):
+                pass
+            thumb_scene.view_settings.look = "None"
+            thumb_scene.view_settings.exposure = 0.0
+            thumb_scene.view_settings.gamma = 1.0
+
+            with bpy.context.temp_override(scene=thumb_scene):
+                bpy.ops.render.render(write_still=True)
+        except (TypeError, RuntimeError, OSError):
+            return False
 
         if tmp_png.exists():
             os.replace(str(tmp_png), str(out_png))
@@ -1059,7 +1068,7 @@ def save_user_material(
         raise ValueError("No active material selected to save.")
     clean_name = name.strip() or mat.name.strip() or "Custom Material"
     lib_dir = get_user_materials_dir(context, create=True)
-    existing = scan_user_materials(context, force=True)
+    existing = scan_user_materials(context, force=not _cache_valid)
     slug = _make_safe_slug(clean_name, lib_dir, existing, overwrite=overwrite)
 
     blend_fp = lib_dir / f"{slug}.blend"
@@ -1067,6 +1076,8 @@ def save_user_material(
     thumb_fp = lib_dir / f"{slug}.png"
 
     mat_copy: bpy.types.Material | None = None
+    conflicting_mat: bpy.types.Material | None = None
+    conflicting_mat_name: str = ""
     temp_groups: list[bpy.types.NodeTree] = []
     temp_objects: list[bpy.types.Object] = []
     temp_images: list[bpy.types.Image] = []
@@ -1124,13 +1135,24 @@ def save_user_material(
 
         from .asset_library import mark_asset, write_catalogs
 
+        thumb_ok = False
         if render_thumbnail:
-            render_material_thumbnail(mat_copy, stage_thumb, has_alpha=features.has_alpha, size=192)
+            thumb_ok = bool(
+                render_material_thumbnail(mat_copy, stage_thumb, has_alpha=features.has_alpha, size=192)
+            ) and stage_thumb.is_file()
+
+        if mat_copy.name != clean_name:
+            cand_conflict = bpy.data.materials.get(clean_name)
+            if cand_conflict is not None and cand_conflict != mat_copy and cand_conflict.library is None:
+                conflicting_mat = cand_conflict
+                conflicting_mat_name = cand_conflict.name
+                conflicting_mat.name = "#bp_save_mat_conflict_tmp"
+                mat_copy.name = clean_name
 
         tag_list = [t.strip() for t in (tags or "").split(",") if t.strip()]
         asset_category = category if category in dict(USER_MATERIAL_CATEGORIES) else "GENERAL"
         write_catalogs(lib_dir)
-        mark_asset(mat_copy, asset_category, tag_list, stage_thumb if stage_thumb.is_file() else thumb_fp)
+        mark_asset(mat_copy, asset_category, tag_list, stage_thumb if thumb_ok else thumb_fp)
         bpy.data.libraries.write(str(stage_blend), {mat_copy}, fake_user=True, compress=True)
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         payload = {
@@ -1151,7 +1173,7 @@ def save_user_material(
             (stage_blend, blend_fp),
             (stage_meta, meta_fp),
         ]
-        if render_thumbnail:
+        if thumb_ok:
             commit_pairs.append((stage_thumb, thumb_fp))
 
         for _, final_fp in commit_pairs:
@@ -1225,18 +1247,46 @@ def save_user_material(
             shutil.rmtree(stage_dir, ignore_errors=True)
         if mat_copy is not None and mat_copy.name in bpy.data.materials:
             bpy.data.materials.remove(mat_copy, do_unlink=True)
-        for g in reversed(temp_groups):
-            if g.name in bpy.data.node_groups and count_real_node_group_users(g) == 0:
-                g.use_fake_user = False
-                bpy.data.node_groups.remove(g, do_unlink=True)
+        if conflicting_mat is not None:
+            try:
+                conflicting_mat.name = conflicting_mat_name
+            except (ReferenceError, RuntimeError):
+                pass
+        pending_groups = list(temp_groups)
+        while pending_groups:
+            removed_any = False
+            remaining: list[bpy.types.NodeTree] = []
+            for g in pending_groups:
+                try:
+                    if g.name not in bpy.data.node_groups:
+                        continue
+                    if count_real_node_group_users(g) == 0:
+                        g.use_fake_user = False
+                        bpy.data.node_groups.remove(g, do_unlink=True)
+                        removed_any = True
+                    else:
+                        remaining.append(g)
+                except (ReferenceError, RuntimeError):
+                    pass
+            if not removed_any:
+                break
+            pending_groups = remaining
         for obj in temp_objects:
-            if obj.name in bpy.data.objects:
-                obj.use_fake_user = False
-                bpy.data.objects.remove(obj, do_unlink=True)
+            try:
+                if obj.name in bpy.data.objects:
+                    obj.use_fake_user = False
+                    bpy.data.objects.remove(obj, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
         for im in temp_images:
-            if im.name in bpy.data.images and im.users == 0:
-                im.use_fake_user = False
-                bpy.data.images.remove(im, do_unlink=True)
+            try:
+                if im.name in bpy.data.images:
+                    real_users = im.users - (1 if im.use_fake_user else 0)
+                    if real_users <= 0:
+                        im.use_fake_user = False
+                        bpy.data.images.remove(im, do_unlink=True)
+            except (ReferenceError, RuntimeError):
+                pass
         if pack_dir is not None:
             try:
                 pack_dir.cleanup()
@@ -1257,6 +1307,11 @@ def save_user_material(
         created_at=created_at,
     )
     _upsert_cached_user_material(entry, lib_dir)
+    from ..properties import revalidate_user_asset_enums
+
+    ctx = context or getattr(bpy, "context", None)
+    for scn in bpy.data.scenes:
+        revalidate_user_asset_enums(getattr(scn, "bp_props", None), ctx)
     return entry
 
 
@@ -1360,7 +1415,14 @@ def delete_user_material(slug: str, context: bpy.types.Context | None = None) ->
                 removed = True
             except OSError:
                 pass
+    if entry.blend_path.exists() or entry.meta_path.exists():
+        return False
     _remove_cached_user_material(slug, entry.blend_path.parent)
+    from ..properties import revalidate_user_asset_enums
+
+    ctx = context or getattr(bpy, "context", None)
+    for scn in bpy.data.scenes:
+        revalidate_user_asset_enums(getattr(scn, "bp_props", None), ctx)
     return removed
 
 
@@ -1374,8 +1436,13 @@ def get_user_material_category_items(_self, context) -> list[tuple[str, str, str
     return items
 
 
-def filter_user_materials(context: bpy.types.Context | None = None) -> list[UserMaterialEntry]:
-    props = get_scene_props(context)
+def filter_user_materials(
+    context: bpy.types.Context | None = None,
+    *,
+    props=None,
+) -> list[UserMaterialEntry]:
+    if props is None:
+        props = get_scene_props(context)
     query = (props.user_mat_search if props else "").strip().lower()
     cat = (props.user_mat_category if props else "ALL") or "ALL"
 
@@ -1392,7 +1459,16 @@ def filter_user_materials(context: bpy.types.Context | None = None) -> list[User
 
 
 def get_filtered_user_material_items(_self, context) -> list[tuple[str, str, str, int, int]]:
-    filtered = filter_user_materials(context)
+    owner_props = _self if isinstance(_self, bpy.types.PropertyGroup) else None
+    props = owner_props if owner_props is not None else get_scene_props(context)
+    query = (props.user_mat_search if props else "").strip().lower()
+    cat = (props.user_mat_category if props else "ALL") or "ALL"
+    scan_user_materials(context)
+    cache_key = (_cache_dir_str, query, cat)
+    if _USER_MAT_ENUM_CACHE.get("items_key") == cache_key and "items" in _USER_MAT_ENUM_CACHE:
+        return _USER_MAT_ENUM_CACHE["items"]
+
+    filtered = filter_user_materials(context, props=props)
     items: list[tuple[str, str, str, int, int]] = []
     for entry in filtered:
         icon_id = _get_user_mat_icon_id(entry)
@@ -1403,5 +1479,6 @@ def get_filtered_user_material_items(_self, context) -> list[tuple[str, str, str
     if not items:
         items.append(("__NONE__", "No Saved Materials", "Save active material to build your library", 0, 0))
 
+    _USER_MAT_ENUM_CACHE["items_key"] = cache_key
     _USER_MAT_ENUM_CACHE["items"] = items
     return items

@@ -1320,18 +1320,27 @@ def create_decal_from_operator(
     if mode == "PBR":
         dir_path = Path(filepath).parent
         file_list = [dir_path / f.name for f in files] if files and len(files) > 0 else [Path(filepath)]
-        for fp in file_list:
-            role = _detect_pbr_map_role(fp.name)
-            if role is None:
-                pbr_role_warnings.append(f"Unrecognized PBR role skipped: {fp.name}")
-                continue
-            if role in pbr_images:
-                pbr_role_warnings.append(
-                    f"Duplicate PBR role '{role}': kept '{pbr_images[role].name}', ignored '{fp.name}'"
-                )
-                continue
-            im = _load_decal_image(str(fp), "sRGB" if role == "base_color" else "Non-Color")
-            pbr_images[role] = im
+        before_im_ptrs = {im.as_pointer() for im in bpy.data.images}
+        try:
+            for fp in file_list:
+                role = _detect_pbr_map_role(fp.name)
+                if role is None:
+                    pbr_role_warnings.append(f"Unrecognized PBR role skipped: {fp.name}")
+                    continue
+                if role in pbr_images:
+                    pbr_role_warnings.append(
+                        f"Duplicate PBR role '{role}': kept '{pbr_images[role].name}', ignored '{fp.name}'"
+                    )
+                    continue
+                im = _load_decal_image(str(fp), "sRGB" if role == "base_color" else "Non-Color")
+                pbr_images[role] = im
+        except (RuntimeError, OSError) as exc:
+            for im in list(pbr_images.values()):
+                if im.as_pointer() not in before_im_ptrs and im.name in bpy.data.images and im.users == 0:
+                    bpy.data.images.remove(im, do_unlink=True)
+            if operator is not None:
+                operator.report({"ERROR"}, f"Could not load decal image: {exc}")
+            return False
         if pbr_role_warnings:
             msg = "; ".join(pbr_role_warnings)
             if operator is not None:
@@ -1345,7 +1354,12 @@ def create_decal_from_operator(
             aspect = ref_img.size[0] / ref_img.size[1]
         stem_label = Path(filepath).stem
     else:
-        loaded_img = _load_decal_image(filepath, "Non-Color" if mode == "NORMAL" else "sRGB")
+        try:
+            loaded_img = _load_decal_image(filepath, "Non-Color" if mode == "NORMAL" else "sRGB")
+        except (RuntimeError, OSError) as exc:
+            if operator is not None:
+                operator.report({"ERROR"}, f"Could not load decal image: {exc}")
+            return False
         if loaded_img.size[0] > 0 and loaded_img.size[1] > 0:
             aspect = loaded_img.size[0] / loaded_img.size[1]
         stem_label = Path(filepath).stem
@@ -1420,7 +1434,7 @@ def create_decal_from_operator(
 
 def select_projector_for_node(context: bpy.types.Context, node_name: str = "") -> bool:
     """Select the projector Empty corresponding to the named or active Decal node."""
-    tree = get_edit_node_tree(context)
+    tree = get_edit_node_tree(context, allow_linked=True)
     if tree is None:
         return False
     node = tree.nodes.get(node_name) if node_name else tree.nodes.active
@@ -1524,17 +1538,21 @@ def select_node_for_projector(context: bpy.types.Context, empty_name: str = "") 
                 except (AttributeError, RuntimeError):
                     pass
 
-    for obj in context.selected_objects:
-        obj.select_set(False)
-    empty.hide_set(False)
-    empty.select_set(True)
-    context.view_layer.objects.active = empty
+    in_view_layer = empty.name in context.view_layer.objects
+    if in_view_layer:
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        empty.hide_set(False)
+        empty.select_set(True)
+        context.view_layer.objects.active = empty
 
     return bool(
         found_node.select
         and found_tree.nodes.active == found_node
-        and empty.select_get()
-        and context.view_layer.objects.active == empty
+        and (
+            not in_view_layer
+            or (empty.select_get() and context.view_layer.objects.active == empty)
+        )
     )
 
 
@@ -1543,7 +1561,10 @@ def toggle_decal_visibility(context: bpy.types.Context, empty_name: str = "") ->
     if empty_name:
         obj = bpy.data.objects.get(empty_name)
         if obj is not None:
-            obj.hide_set(not obj.hide_get())
+            if obj.name in context.view_layer.objects:
+                obj.hide_set(not obj.hide_get())
+            else:
+                obj.hide_viewport = not obj.hide_viewport
         return
     col = get_decal_collection(getattr(context, "scene", None))
     if col is not None:
@@ -1747,7 +1768,7 @@ def toggle_decal_module(context: bpy.types.Context, module: str) -> bool:
         return False
 
     nt = node.node_tree
-    if _count_real_node_group_users(nt) > 1:
+    if _count_real_node_group_users(nt) > 1 or nt.library is not None:
         nt = nt.copy()
         node.node_tree = nt
     nodes = nt.nodes

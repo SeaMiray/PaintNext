@@ -22,7 +22,9 @@ def write_catalogs(directory):
     }
     catalogs["LAYER_PRESETS"] = "Layer Presets"
     path = directory / "blender_assets.cats.txt"
-    old = path.read_text(encoding="utf-8-sig") if path.exists() else "VERSION 1\n"
+    old = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+    if not old.strip():
+        old = "VERSION 1\n"
     known = {line.partition(":")[0].strip() for line in old.splitlines() if ":" in line}
     additions = []
     for category, name in catalogs.items():
@@ -66,8 +68,16 @@ def register_asset_library(context, directory):
     write_catalogs(directory)
     libraries = context.preferences.filepaths.asset_libraries
     resolved = directory.resolve()
-    library = next((entry for entry in libraries
-                    if entry.path and Path(bpy.path.abspath(entry.path)).resolve() == resolved), None)
+    library = None
+    for entry in libraries:
+        if not entry.path:
+            continue
+        try:
+            if Path(bpy.path.abspath(entry.path)).resolve() == resolved:
+                library = entry
+                break
+        except (OSError, ValueError):
+            continue
     if library is None:
         library = libraries.new(name="3D Blend Painter Materials", directory=str(resolved))
     try:
@@ -83,9 +93,12 @@ def sync_saved_material_assets(entries):
     upgraded = 0
     for entry in entries:
         path = entry.blend_path
-        with bpy.data.libraries.load(str(path), assets_only=True) as (data_from, _data_to):
-            if entry.datablock_name in data_from.materials:
-                continue
+        try:
+            with bpy.data.libraries.load(str(path), assets_only=True) as (data_from, _data_to):
+                if entry.datablock_name in data_from.materials:
+                    continue
+        except (OSError, RuntimeError, ValueError):
+            continue
         before = set(bpy.data.user_map())
         conflicting_material = None
         try:
@@ -102,16 +115,19 @@ def sync_saved_material_assets(entries):
             if mat.asset_data is not None:
                 continue
             if mat.name != name:
-                conflicting_material = bpy.data.materials.get(name)
-                if conflicting_material is not None:
+                cand_conflict = bpy.data.materials.get(name)
+                if cand_conflict is not None and cand_conflict.library is None:
+                    conflicting_material = cand_conflict
                     conflicting_material.name = "#bp_asset_sync_local"
-                mat.name = name
+                    mat.name = name
             mark_asset(mat, entry.category, entry.tags, entry.thumb_path)
             with tempfile.TemporaryDirectory(prefix=".bp_asset_sync_", dir=path.parent) as staged:
                 output = Path(staged) / path.name
                 bpy.data.libraries.write(str(output), {mat}, fake_user=True, compress=True)
                 os.replace(output, path)
             upgraded += 1
+        except (OSError, RuntimeError, ValueError):
+            continue
         finally:
             appended = set(bpy.data.user_map()) - before
             if appended:

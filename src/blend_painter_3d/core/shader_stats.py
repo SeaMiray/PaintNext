@@ -2,13 +2,36 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import bpy
 from bpy.app.handlers import persistent
 
 _STATS_CACHE: dict[int, tuple[int, "ShaderBudgetReport"]] = {}
+_UI_REPORT_CACHE: dict[tuple[int, int], tuple[int, int, "ShaderBudgetReport"]] = {}
+_TREE_EPOCH: int = 0
+_MESH_EPOCH: int = 0
 _CACHE_HANDLER_NAMES = ("load_pre", "load_post", "undo_post", "redo_post")
+
+
+def mesh_geom_epoch() -> int:
+    """Monotonic counter incremented whenever a Mesh datablock updates or scene history reloads."""
+    return _MESH_EPOCH
+
+
+def tree_edit_epoch() -> int:
+    """Monotonic counter incremented whenever a Material or NodeTree updates or scene history reloads."""
+    return _TREE_EPOCH
+
+
+def bump_mesh_epoch() -> None:
+    global _MESH_EPOCH
+    _MESH_EPOCH += 1
+
+
+def bump_tree_epoch() -> None:
+    global _TREE_EPOCH
+    _TREE_EPOCH += 1
 
 
 @dataclass(slots=True)
@@ -28,7 +51,24 @@ class ShaderBudgetReport:
 
 @persistent
 def _on_history_or_load_clear_stats(_dummy=None) -> None:
+    global _TREE_EPOCH, _MESH_EPOCH
     _STATS_CACHE.clear()
+    _UI_REPORT_CACHE.clear()
+    _TREE_EPOCH += 1
+    _MESH_EPOCH += 1
+
+
+@persistent
+def _on_depsgraph_bump_epochs(_scene, depsgraph=None) -> None:
+    global _TREE_EPOCH, _MESH_EPOCH
+    if depsgraph is None:
+        _TREE_EPOCH += 1
+        _MESH_EPOCH += 1
+        return
+    if depsgraph.id_type_updated("MATERIAL") or depsgraph.id_type_updated("NODETREE"):
+        _TREE_EPOCH += 1
+    if depsgraph.id_type_updated("MESH"):
+        _MESH_EPOCH += 1
 
 
 def register_stats_handlers() -> None:
@@ -36,6 +76,8 @@ def register_stats_handlers() -> None:
         h_list = getattr(bpy.app.handlers, h_name, None)
         if h_list is not None and _on_history_or_load_clear_stats not in h_list:
             h_list.append(_on_history_or_load_clear_stats)
+    if _on_depsgraph_bump_epochs not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_bump_epochs)
 
 
 def unregister_stats_handlers() -> None:
@@ -45,6 +87,8 @@ def unregister_stats_handlers() -> None:
             continue
         while _on_history_or_load_clear_stats in h_list:
             h_list.remove(_on_history_or_load_clear_stats)
+    while _on_depsgraph_bump_epochs in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_bump_epochs)
 
 
 def _get_tree_in_links(
@@ -94,8 +138,11 @@ def _active_output_node(tree: bpy.types.NodeTree, node_type: str = "OUTPUT_MATER
 def _compute_tree_signature(
     tree: bpy.types.NodeTree,
     active_stack: set[int] | None = None,
-    memo: dict[int, int] | None = None,
+    memo: dict[tuple[int, frozenset[str] | None], int] | None = None,
     link_maps: dict[int, dict[int, list[bpy.types.NodeLink]]] | None = None,
+    *,
+    is_root: bool = True,
+    target_output_ids: frozenset[str] | None = None,
 ) -> int:
     """Compute topology & property fingerprint over topologically reachable upstream nodes (DAG-memoized)."""
     if active_stack is None:
@@ -107,17 +154,19 @@ def _compute_tree_signature(
     ptr = tree.as_pointer()
     if ptr in active_stack:
         return ptr
-    if ptr in memo:
-        return memo[ptr]
+    mkey = (ptr, target_output_ids if not is_root else None)
+    if mkey in memo:
+        return memo[mkey]
     active_stack.add(ptr)
 
     try:
         in_links = _get_tree_in_links(tree, link_maps)
-        is_root = hasattr(tree, "get_output_node") and any(n.type == "OUTPUT_MATERIAL" for n in tree.nodes)
+        treat_as_root = bool(is_root and hasattr(tree, "get_output_node") and any(n.type == "OUTPUT_MATERIAL" for n in tree.nodes))
 
         start_nodes: list[bpy.types.Node] = []
         visited: set[int] = set()
-        if is_root:
+        custom_root_inputs: dict[int, list[bpy.types.NodeSocket]] = {}
+        if treat_as_root:
             out_node = _active_output_node(tree, "OUTPUT_MATERIAL")
             if out_node is None:
                 # Material has only non-EEVEE (e.g. CYCLES) outputs -> EEVEE budget is zero unless an EEVEE/ALL output is added
@@ -131,7 +180,7 @@ def _compute_tree_signature(
                         )
                     ),
                 ))
-                memo[ptr] = sig
+                memo[mkey] = sig
                 return sig
             start_nodes.append(out_node)
             visited.add(out_node.as_pointer())
@@ -140,6 +189,11 @@ def _compute_tree_signature(
             if gout is not None:
                 start_nodes.append(gout)
                 visited.add(gout.as_pointer())
+                if target_output_ids is not None:
+                    custom_root_inputs[gout.as_pointer()] = [
+                        inp for inp in gout.inputs
+                        if inp.identifier in target_output_ids or inp.name in target_output_ids
+                    ]
             else:
                 for n in tree.nodes:
                     if n.type not in {"OUTPUT_MATERIAL", "GROUP_INPUT", "GROUP_OUTPUT", "REROUTE", "FRAME"}:
@@ -151,13 +205,11 @@ def _compute_tree_signature(
         worklist = list(start_nodes)
         node_entries = []
         link_entries = []
+        group_req_outs: dict[int, tuple[bpy.types.Node, set[str]]] = {}
 
         while worklist:
             n = worklist.pop()
-            sub_sig = 0
             is_muted = bool(getattr(n, "mute", False))
-            if n.type == "GROUP" and not is_muted and n.node_tree is not None:
-                sub_sig = _compute_tree_signature(n.node_tree, active_stack, memo, link_maps)
             bump_str = 0.0
             if n.type == "BUMP":
                 s_in = n.inputs.get("Strength")
@@ -172,10 +224,11 @@ def _compute_tree_signature(
                     getattr(n, "is_active_output", True) if n.type in {"OUTPUT_MATERIAL", "GROUP_OUTPUT"} else False,
                     int(getattr(n, "samples", 0)) if n.type in {"AMBIENT_OCCLUSION", "BEVEL"} else 0,
                     bump_str,
-                    sub_sig,
+                    n.node_tree.as_pointer() if (n.type == "GROUP" and not is_muted and n.node_tree is not None) else 0,
                 )
             )
-            for inp in n.inputs:
+            inputs_to_walk = custom_root_inputs.get(n.as_pointer(), n.inputs)
+            for inp in inputs_to_walk:
                 for lk in in_links.get(inp.as_pointer(), ()):
                     fn = lk.from_node
                     fs = lk.from_socket
@@ -190,14 +243,38 @@ def _compute_tree_signature(
                         )
                     )
                     fp = fn.as_pointer()
+                    if fn.type == "GROUP" and not getattr(fn, "mute", False) and fn.node_tree is not None:
+                        out_id = (fs.identifier or fs.name) if fs is not None else ""
+                        if out_id:
+                            group_req_outs.setdefault(fp, (fn, set()))[1].add(out_id)
+                        else:
+                            group_req_outs.setdefault(fp, (fn, set()))[1].add("__ALL__")
                     if fp not in visited:
                         visited.add(fp)
                         worklist.append(fn)
 
+        sub_sigs = []
+        for gnode, req_outs in group_req_outs.values():
+            req_arg = None if "__ALL__" in req_outs else frozenset(req_outs)
+            sub_sigs.append(
+                (
+                    gnode.name,
+                    _compute_tree_signature(
+                        gnode.node_tree,
+                        active_stack,
+                        memo,
+                        link_maps,
+                        is_root=False,
+                        target_output_ids=req_arg,
+                    ),
+                )
+            )
+
         node_entries.sort()
         link_entries.sort()
-        sig = hash((is_root, tuple(node_entries), tuple(link_entries)))
-        memo[ptr] = sig
+        sub_sigs.sort()
+        sig = hash((treat_as_root, tuple(node_entries), tuple(link_entries), tuple(sub_sigs)))
+        memo[mkey] = sig
         return sig
     finally:
         active_stack.remove(ptr)
@@ -406,35 +483,57 @@ def _walk_reachable(
     return report
 
 
-def analyze_material(material: bpy.types.Material | None, force: bool = False, *, obj=None) -> ShaderBudgetReport:
+def analyze_material(
+    material: bpy.types.Material | None,
+    force: bool = False,
+    *,
+    obj=None,
+    from_ui: bool = False,
+) -> ShaderBudgetReport:
     """Analyze material's reachable shader nodes with lightweight caching."""
     if material is None or material.node_tree is None:
         return ShaderBudgetReport()
     nt = material.node_tree
     ptr = nt.as_pointer()
+    resolved_obj = obj
+    if resolved_obj is None:
+        active = bpy.context.active_object
+        resolved_obj = active if active is not None and active.active_material == material else None
+    obj_ptr = resolved_obj.as_pointer() if resolved_obj is not None else 0
+
+    if from_ui and not force:
+        ui_hit = _UI_REPORT_CACHE.get((ptr, obj_ptr))
+        if ui_hit is not None and ui_hit[0] == _TREE_EPOCH and ui_hit[1] == _MESH_EPOCH:
+            return ui_hit[2]
+
     link_maps: dict[int, dict[int, list[bpy.types.NodeLink]]] = {}
-    sig = _compute_tree_signature(nt, link_maps=link_maps)
+    sig = _compute_tree_signature(nt, link_maps=link_maps, is_root=True)
     cached = _STATS_CACHE.get(ptr)
     if not force and cached is not None and cached[0] == sig:
-        report = cached[1]
+        base_report = cached[1]
     else:
-        report = _walk_reachable(nt, link_maps=link_maps)
+        base_report = _walk_reachable(nt, link_maps=link_maps)
         if len(_STATS_CACHE) >= 128:
             _STATS_CACHE.pop(next(iter(_STATS_CACHE)))
-        _STATS_CACHE[ptr] = (sig, report)
+        _STATS_CACHE[ptr] = (sig, base_report)
 
     from .cache_management import iter_cache_nodes, stale_cache, uv_signature
 
     caches = list(iter_cache_nodes(((nt, ()),), per_instance=True))
-    if caches and obj is None:
-        active = bpy.context.active_object
-        obj = active if active is not None and active.active_material == material else None
-    uv = uv_signature(obj) if caches else ""
-    report.cache_count = len(caches)
-    report.stale_cache_count = sum(stale_cache(node, uv, chain=chain) for _tree, chain, node in caches)
+    uv = uv_signature(resolved_obj) if caches else ""
+    stale_cnt = sum(stale_cache(node, uv, chain=chain) for _tree, chain, node in caches)
+    report = replace(base_report, cache_count=len(caches), stale_cache_count=stale_cnt)
+    if from_ui:
+        if len(_UI_REPORT_CACHE) >= 128:
+            _UI_REPORT_CACHE.pop(next(iter(_UI_REPORT_CACHE)))
+        _UI_REPORT_CACHE[(ptr, obj_ptr)] = (_TREE_EPOCH, _MESH_EPOCH, report)
     return report
 
 
 def invalidate_cache() -> None:
     """Clear cached shader budget reports."""
+    global _TREE_EPOCH, _MESH_EPOCH
     _STATS_CACHE.clear()
+    _UI_REPORT_CACHE.clear()
+    _TREE_EPOCH += 1
+    _MESH_EPOCH += 1

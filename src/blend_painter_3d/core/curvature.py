@@ -13,6 +13,11 @@ from .context_utils import get_scene_props
 from .node_builders import spawn_attribute_mask
 
 _CURV_GEOM_SIG_PROP = "bp_curv_geom_sig"
+_STALE_UI_CACHE: dict[int, tuple[int, str, str, int, bool]] = {}
+
+
+def invalidate_curvature_cache() -> None:
+    _STALE_UI_CACHE.clear()
 
 
 def _hash_geom_arrays(
@@ -59,7 +64,45 @@ def compute_mesh_geometry_signature(mesh: bpy.types.Mesh) -> str:
     return _hash_geom_arrays(n_verts, n_edges, n_polys, n_loops, co, ev, poly_totals, loop_verts)
 
 
-def _compute_bmesh_geometry_signature(bm: bmesh.types.BMesh, eu: np.ndarray, ev: np.ndarray) -> str:
+def _compute_bmesh_geometry_signature(
+    bm: bmesh.types.BMesh,
+    eu: np.ndarray | None = None,
+    ev: np.ndarray | None = None,
+    *,
+    read_only: bool = False,
+) -> str:
+    if read_only:
+        vert_idx = {v: i for i, v in enumerate(bm.verts)}
+        n_verts = len(vert_idx)
+        n_edges = len(bm.edges)
+        n_polys = len(bm.faces)
+        co = (
+            np.fromiter((c for v in bm.verts for c in v.co), dtype=np.float32, count=n_verts * 3)
+            if n_verts > 0
+            else np.empty(0, dtype=np.float32)
+        )
+        edges_i32 = (
+            np.fromiter(
+                (vert_idx[v] for e in bm.edges for v in e.verts),
+                dtype=np.int32,
+                count=n_edges * 2,
+            )
+            if n_edges > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        poly_totals = (
+            np.fromiter((len(f.loops) for f in bm.faces), dtype=np.int32, count=n_polys)
+            if n_polys > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        n_loops = int(poly_totals.sum()) if n_polys > 0 else 0
+        loop_verts = (
+            np.fromiter((vert_idx[lp.vert] for f in bm.faces for lp in f.loops), dtype=np.int32, count=n_loops)
+            if n_loops > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        return _hash_geom_arrays(n_verts, n_edges, n_polys, n_loops, co, edges_i32, poly_totals, loop_verts)
+
     bm.verts.ensure_lookup_table()
     bm.verts.index_update()
     bm.faces.ensure_lookup_table()
@@ -72,7 +115,7 @@ def _compute_bmesh_geometry_signature(bm: bmesh.types.BMesh, eu: np.ndarray, ev:
     )
     edges_i32 = (
         np.column_stack((eu, ev)).astype(np.int32).ravel()
-        if len(eu) > 0
+        if eu is not None and ev is not None and len(eu) > 0
         else np.empty(0, dtype=np.int32)
     )
     poly_totals = (
@@ -89,7 +132,12 @@ def _compute_bmesh_geometry_signature(bm: bmesh.types.BMesh, eu: np.ndarray, ev:
     return _hash_geom_arrays(n_verts, len(bm.edges), n_polys, n_loops, co, edges_i32, poly_totals, loop_verts)
 
 
-def is_curvature_stale(obj: bpy.types.Object | None, max_verts: int | None = None) -> bool:
+def is_curvature_stale(
+    obj: bpy.types.Object | None,
+    max_verts: int | None = None,
+    *,
+    from_ui: bool = False,
+) -> bool:
     """Return True if curvature attributes exist on `obj` but geometry changed since they were baked."""
     if obj is None or obj.type != "MESH" or obj.data is None:
         return False
@@ -104,16 +152,30 @@ def is_curvature_stale(obj: bpy.types.Object | None, max_verts: int | None = Non
     stored = mesh.get(_CURV_GEOM_SIG_PROP)
     if not isinstance(stored, str) or not stored:
         return True
+    if from_ui:
+        from .shader_stats import mesh_geom_epoch
+
+        epoch = mesh_geom_epoch()
+        mptr = mesh.as_pointer()
+        cached = _STALE_UI_CACHE.get(mptr)
+        if (
+            cached is not None
+            and cached[0] == epoch
+            and cached[1] == obj.mode
+            and cached[2] == stored
+            and cached[3] == len(mesh.vertices)
+        ):
+            return cached[4]
     if obj.mode == "EDIT":
         bm = bmesh.from_edit_mesh(mesh)
-        bm.verts.ensure_lookup_table()
-        bm.verts.index_update()
-        bm.edges.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-        eu = np.array([e.verts[0].index for e in bm.edges], dtype=np.int32)
-        ev = np.array([e.verts[1].index for e in bm.edges], dtype=np.int32)
-        return stored != _compute_bmesh_geometry_signature(bm, eu, ev)
-    return stored != compute_mesh_geometry_signature(mesh)
+        stale = stored != _compute_bmesh_geometry_signature(bm, read_only=True)
+    else:
+        stale = stored != compute_mesh_geometry_signature(mesh)
+    if from_ui:
+        if len(_STALE_UI_CACHE) >= 128:
+            _STALE_UI_CACHE.clear()
+        _STALE_UI_CACHE[mptr] = (epoch, obj.mode, stored, len(mesh.vertices), stale)
+    return stale
 
 
 def needs_curvature_update(obj: bpy.types.Object | None) -> bool:
@@ -147,7 +209,9 @@ def bake_curvature_attributes(
     Uses signed dihedral edge angles via bmesh + NumPy neighbor smoothing.
     Renders in real-time in both EEVEE and Cycles with zero ShaderNodeBevel/AO overhead.
     """
-    mesh = obj.data
+    mesh = getattr(obj, "data", None)
+    if mesh is None or mesh.library is not None:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
     is_edit = obj.mode == "EDIT"
     bm = bmesh.from_edit_mesh(mesh) if is_edit else bmesh.new()
     try:
@@ -163,49 +227,55 @@ def bake_curvature_attributes(
             return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
 
         n_edges = len(bm.edges)
-        angle_sum = np.zeros(n_verts, dtype=np.float64)
-        angle_cnt = np.zeros(n_verts, dtype=np.int32)
-        peak_ang = np.zeros(n_verts, dtype=np.float64)
-        peak_abs = np.zeros(n_verts, dtype=np.float64)
-        eu = np.empty(n_edges, dtype=np.int32)
-        ev = np.empty(n_edges, dtype=np.int32)
+        angle_sum_l = [0.0] * n_verts
+        angle_cnt_l = [0] * n_verts
+        peak_ang_l = [0.0] * n_verts
+        peak_abs_l = [0.0] * n_verts
+        eu_l = [0] * n_edges
+        ev_l = [0] * n_edges
 
         for ei, edge in enumerate(bm.edges):
             u = edge.verts[0].index
             v = edge.verts[1].index
-            eu[ei] = u
-            ev[ei] = v
+            eu_l[ei] = u
+            ev_l[ei] = v
             if len(edge.link_faces) == 2:
                 # Positive signed angle corresponds to convex ridge; negative to concave valley.
                 # Blender bmesh calc_face_angle_signed returns >0 for convex edges on outward-oriented meshes.
                 ang = edge.calc_face_angle_signed(0.0)
-                abs_ang = abs(ang)
-                angle_sum[u] += ang
-                angle_cnt[u] += 1
-                if abs_ang > peak_abs[u]:
-                    peak_abs[u] = abs_ang
-                    peak_ang[u] = ang
-                angle_sum[v] += ang
-                angle_cnt[v] += 1
-                if abs_ang > peak_abs[v]:
-                    peak_abs[v] = abs_ang
-                    peak_ang[v] = ang
+                abs_ang = -ang if ang < 0.0 else ang
+                angle_sum_l[u] += ang
+                angle_cnt_l[u] += 1
+                if abs_ang > peak_abs_l[u]:
+                    peak_abs_l[u] = abs_ang
+                    peak_ang_l[u] = ang
+                angle_sum_l[v] += ang
+                angle_cnt_l[v] += 1
+                if abs_ang > peak_abs_l[v]:
+                    peak_abs_l[v] = abs_ang
+                    peak_ang_l[v] = ang
+
+        eu = np.asarray(eu_l, dtype=np.int32)
+        ev = np.asarray(ev_l, dtype=np.int32)
+        angle_sum = np.asarray(angle_sum_l, dtype=np.float64)
+        angle_cnt = np.asarray(angle_cnt_l, dtype=np.int32)
+        peak_ang = np.asarray(peak_ang_l, dtype=np.float64)
 
         has_ang = angle_cnt > 0
         mean_ang = np.zeros(n_verts, dtype=np.float64)
         mean_ang[has_ang] = angle_sum[has_ang] / angle_cnt[has_ang]
         signed_curv = (0.6 * peak_ang + 0.4 * mean_ang).astype(np.float32)
 
-        # Optional vectorizable neighbor smoothing passes
+        # Optional vectorizable neighbor smoothing passes (bincount runs in C and beats np.add.at)
         if smooth_iters > 0 and n_edges > 0:
             src_idx = np.concatenate((eu, ev))
             dst_idx = np.concatenate((ev, eu))
             deg = np.bincount(src_idx, minlength=n_verts).astype(np.float32)
             deg = np.maximum(deg, 1.0)
             for _ in range(smooth_iters):
-                acc = np.zeros(n_verts, dtype=np.float32)
-                np.add.at(acc, src_idx, signed_curv[dst_idx])
-                nbr_avg = acc / deg
+                nbr_avg = (
+                    np.bincount(src_idx, weights=signed_curv[dst_idx], minlength=n_verts).astype(np.float32) / deg
+                )
                 signed_curv = 0.5 * signed_curv + 0.5 * nbr_avg
 
         scale = float(contrast) / (math.pi * 0.5)
@@ -232,6 +302,7 @@ def bake_curvature_attributes(
                 vert[l_curv] = m_list[vi]
             bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
             mesh[_CURV_GEOM_SIG_PROP] = _compute_bmesh_geometry_signature(bm, eu, ev)
+            _STALE_UI_CACHE.pop(mesh.as_pointer(), None)
             return convex, concave
     finally:
         if not is_edit:
@@ -241,6 +312,7 @@ def bake_curvature_attributes(
     _ensure_float_point_attr(mesh, "bp_cavity", concave)
     _ensure_float_point_attr(mesh, "bp_curvature", centered)
     mesh[_CURV_GEOM_SIG_PROP] = compute_mesh_geometry_signature(mesh)
+    _STALE_UI_CACHE.pop(mesh.as_pointer(), None)
     mesh.update()
     return convex, concave
 
@@ -372,6 +444,10 @@ def build_live_curvature_tree():
 
 
 def add_live_curvature(obj):
+    from .context_utils import is_id_editable
+
+    if obj is None or obj.type != "MESH" or not is_id_editable(obj):
+        return None
     existing = get_live_curvature(obj)
     if existing is not None:
         existing.show_viewport = existing.show_render = True
@@ -383,6 +459,10 @@ def add_live_curvature(obj):
 
 
 def apply_live_curvature(context, obj):
+    from .context_utils import is_id_editable
+
+    if obj is None or obj.type != "MESH" or obj.data is None or not is_id_editable(obj):
+        return False
     mod = get_live_curvature(obj)
     if mod is None or obj.mode != "OBJECT":
         return False
@@ -396,6 +476,7 @@ def apply_live_curvature(context, obj):
         applied = False
     if applied:
         obj.data[_CURV_GEOM_SIG_PROP] = compute_mesh_geometry_signature(obj.data)
+        _STALE_UI_CACHE.pop(obj.data.as_pointer(), None)
     elif obj.data != mesh_before:
         failed_mesh = obj.data
         obj.data = mesh_before

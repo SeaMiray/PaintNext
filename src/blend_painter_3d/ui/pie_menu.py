@@ -127,7 +127,10 @@ class BP_MT_PieMenu(Menu):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         area = getattr(context, "area", None)
-        return area is not None and area.ui_type == "ShaderNodeTree"
+        if area is None or area.ui_type != "ShaderNodeTree":
+            return False
+        space = getattr(context, "space_data", None)
+        return space is None or getattr(space, "shader_type", "OBJECT") == "OBJECT"
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout

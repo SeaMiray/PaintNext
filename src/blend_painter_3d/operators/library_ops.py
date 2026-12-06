@@ -44,6 +44,10 @@ class BP_OT_ToggleFavorite(Operator):
             self.report({"WARNING"}, "Enable addon preferences to persist favorites")
             return {"CANCELLED"}
         state = toggle_favorite_node(target, prefs)
+        if props is not None:
+            from ..properties import revalidate_library_enums
+
+            revalidate_library_enums(props, context)
         msg = f"Pinned '{target}' to favorites" if state else f"Removed '{target}' from favorites"
         self.report({"INFO"}, msg)
         return {"FINISHED"}
@@ -69,6 +73,11 @@ class BP_OT_EnableAllCategories(Operator):
                     setattr(prefs, attr, True)
                 elif self.preset == "DEFAULT":
                     setattr(prefs, attr, default_enabled)
+        props = get_scene_props(context)
+        if props is not None:
+            from ..properties import revalidate_library_enums
+
+            revalidate_library_enums(props, context)
         return {"FINISHED"}
 
 
@@ -79,8 +88,13 @@ class BP_OT_RefreshNodeLibrary(Operator):
     bl_label = "Refresh Node Library"
     bl_options = {"INTERNAL"}
 
-    def execute(self, _context: bpy.types.Context) -> set[str]:
+    def execute(self, context: bpy.types.Context) -> set[str]:
         invalidate_library_cache()
         entries = scan_thumbnail_index(force=True)
+        props = get_scene_props(context)
+        if props is not None:
+            from ..properties import revalidate_library_enums
+
+            revalidate_library_enums(props, context)
         self.report({"INFO"}, f"Indexed {len(entries)} library nodes")
         return {"FINISHED"}
