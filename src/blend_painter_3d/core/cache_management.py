@@ -12,6 +12,7 @@ from .library_loader import _compute_library_group_hash
 from .node_builders import mix_sockets
 
 SURFACE_NORMAL = object()
+_SIGNATURE_VERSION = 2
 
 
 def _socket_default(socket):
@@ -172,13 +173,19 @@ def cache_is_layer(node):
                 and (node.node_tree.get("bp_is_layer") or node.node_tree.get("bp_is_mix_layers")))
 
 
-def upstream_signature(wrapper, chain=()):
-    """Hash the upstream graph, following Group Inputs out through the baked instance path."""
+def _upstream_graph_signature(wrapper, chain, image_key=None):
+    """Follow Group Inputs out through the baked instance path."""
     stack0 = tuple(item[1] if isinstance(item, tuple) else item for item in (chain or ()))
     pending = [(wrapper, stack0)]
     seen = set()
     entries = []
-    group_memo, link_maps = {}, {}
+    group_memo, link_maps, node_keys = {}, {}, {}
+
+    def node_key(node):
+        if image_key is None:
+            return node.name
+        return str(node_keys.setdefault(node, len(node_keys)))
+
     while pending:
         node, stack = pending.pop()
         key = (node.as_pointer(), tuple(group.as_pointer() for group in stack))
@@ -192,13 +199,17 @@ def upstream_signature(wrapper, chain=()):
         if source is None:
             source = node
         subgroup = getattr(source, "node_tree", None)
-        graph_hash = _compute_library_group_hash(subgroup, group_memo) if subgroup is not None else ""
+        graph_hash = _compute_library_group_hash(subgroup, group_memo, image_key=image_key) if subgroup is not None else ""
+        key = node_key(node)
+        source_image = getattr(source, "image", None)
+        if source_image is not None and image_key is not None:
+            entries.append((key, "IMAGE", image_key(source_image)))
         entries.append((
-            node.name, source.bl_idname, bool(node.mute), bool(source.mute),
-            bake_presets._node_feature_socket_sig(node, links),
-            bake_presets._node_feature_socket_sig(source) if source != node else (),
+            key, source.bl_idname, bool(node.mute), bool(source.mute),
+            bake_presets._node_feature_socket_sig(node, links, include_image=image_key is None),
+            bake_presets._node_feature_socket_sig(source, include_image=image_key is None) if source != node else (),
             graph_hash,
-            sorted((lk.from_node.name, lk.from_socket.identifier, lk.to_socket.identifier) for lk in active),
+            sorted((node_key(lk.from_node), lk.from_socket.identifier, lk.to_socket.identifier) for lk in active),
         ))
         for link in active:
             current, current_stack = link, stack
@@ -219,13 +230,65 @@ def upstream_signature(wrapper, chain=()):
                     entries.append((label, "VAL", bool(outer.mute), _socket_default(outer_in)))
                     current = None
                     break
-                entries.append((label, "LINK", bool(outer.mute), external.from_node.name,
+                entries.append((label, "LINK", bool(outer.mute), node_key(external.from_node),
                                 external.from_socket.identifier, bool(external.is_muted)))
                 current, current_stack = external, outer_stack
             if current is not None:
                 pending.append((current.from_node, current_stack))
     entries.sort(key=lambda entry: (str(entry[0]), repr(entry)))
     return blake2b(repr(entries).encode("utf-8"), digest_size=16).hexdigest()
+
+
+def _graph_and_images(wrapper, chain):
+    # Record image bindings in graph order. Datablock identity deduplicates reads within
+    # an inspection and is never written to the blend file.
+    images = {}
+
+    def image_key(image):
+        return images.setdefault(image, len(images))
+
+    return _upstream_graph_signature(wrapper, chain, image_key), tuple(images)
+
+
+def _image_digest(image):
+    from .udim_atlas import read_all_udim_tiles_rgba, read_single_image_rgba
+
+    try:
+        if image.source == "TILED":
+            tiles = read_all_udim_tiles_rgba(image, [tile.number for tile in image.tiles], live=True)
+        else:
+            pixels = read_single_image_rgba(image)
+            tiles = {0: pixels} if pixels is not None else None
+        if not tiles:
+            return None
+        digest = blake2b(digest_size=16)
+        digest.update(repr((image.source, image.colorspace_settings.name, image.alpha_mode)).encode("utf-8"))
+        for tile, (pixels, width, height) in sorted(tiles.items()):
+            digest.update(repr((tile, width, height)).encode("utf-8"))
+            digest.update(np.ascontiguousarray(pixels, dtype="<f4"))
+        return digest.hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _image_signatures(images, digests, *, read_images):
+    result = []
+    for image in images:
+        key = image.session_uid
+        if read_images and key not in digests:
+            digests[key] = _image_digest(image)
+        result.append(digests.get(key))
+    return result
+
+
+def record_cache_signature(wrapper, chain, obj, *, digests=None):
+    graph, images = _graph_and_images(wrapper, chain)
+    signatures = _image_signatures(images, {} if digests is None else digests, read_images=True)
+    nt = wrapper.node_tree
+    nt["bp_cache_sig_version"] = _SIGNATURE_VERSION
+    nt["bp_cache_upstream_sig"] = graph
+    nt["bp_cache_image_sigs"] = ",".join(signature or "?" for signature in signatures)
+    nt["bp_cache_uv_sig"] = uv_signature(obj)
 
 
 def uv_signature(obj):
@@ -310,12 +373,31 @@ def iter_cache_nodes(roots, *, descend_parked=False, per_instance=False, max_ins
                 pending.append((node.node_tree, (*chain, (tree, node))))
 
 
-def stale_cache(node, uv_sig="", chain=()):
+def stale_cache(node, uv_sig="", chain=(), *, digests=None, read_images=True, dependencies=None):
     nt = node.node_tree
     upstream = nt.get("bp_cache_upstream_sig")
     uv = nt.get("bp_cache_uv_sig")
-    return bool((upstream and upstream != upstream_signature(node, chain=chain))
-                or (uv and uv_sig and uv != uv_sig))
+    graph, images = _graph_and_images(node, chain)
+    if dependencies is not None:
+        dependencies.update(image.session_uid for image in images)
+    if uv and uv_sig and uv != uv_sig:
+        return True
+    if nt.get("bp_cache_sig_version") != _SIGNATURE_VERSION:
+        if images:
+            return True
+        return bool(upstream and upstream != _upstream_graph_signature(node, chain))
+    if upstream != graph:
+        return True
+    saved = str(nt.get("bp_cache_image_sigs", "")).split(",") if images else []
+    if len(saved) != len(images) or "?" in saved:
+        return True
+    if digests is None:
+        digests = {}
+    current = _image_signatures(images, digests, read_images=read_images)
+    return any(
+        image.session_uid in digests and actual != expected
+        for image, actual, expected in zip(images, current, saved)
+    )
 
 
 @contextmanager
@@ -370,10 +452,15 @@ def _discard_cache_tree(tree):
             bpy.data.images.remove(image)
 
 
-def _refresh_cache(context, tree, chain, wrapper, operator):
+def _refresh_cache(context, tree, chain, wrapper, operator, digests):
     from .baker import _copy_node_settings, cache_selected_node, is_smart_cache_node
     from .context_utils import count_real_node_group_users
 
+    _, images = _graph_and_images(wrapper, chain)
+    if None in _image_signatures(images, digests, read_images=True):
+        if operator:
+            operator.report({"WARNING"}, f"Cannot refresh '{wrapper.label or wrapper.name}': upstream image unavailable")
+        return False
     if count_real_node_group_users(wrapper.node_tree) > 1 or wrapper.node_tree.library is not None:
         cloned = wrapper.node_tree.copy()
         cloned.use_fake_user = False
@@ -428,11 +515,19 @@ def _refresh_cache(context, tree, chain, wrapper, operator):
             elif rec_idx < len(wrapper.outputs) and _is_normal_vector_output(
                     sample.outputs[src_idx], [lk.to_socket for lk in wrapper.outputs[rec_idx].links]):
                 force_normals.add(src_idx)
-        if not cache_selected_node(context, operator, _tree=tree, _chain=chain, _force_normal_indices=force_normals):
+        if not cache_selected_node(context, operator, _tree=tree, _chain=chain,
+                                   _force_normal_indices=force_normals, _image_digests=digests):
             return False
         baked_wrapper = tree.nodes.active
         if not is_smart_cache_node(baked_wrapper):
             return False
+        # Cycles can unload an image buffer during a bake. Check that any unloaded
+        # source can still be read before publishing the replacement textures.
+        for image in images:
+            if not image.has_data and _image_digest(image) != digests[image.session_uid]:
+                if operator:
+                    operator.report({"WARNING"}, f"Source image '{image.name}' became unavailable during refresh")
+                return False
         fresh_nt = baked_wrapper.node_tree
         fresh = fresh_nt.nodes["BP_Cache_Source"].node_tree
         old_cache = source.node_tree
@@ -447,8 +542,7 @@ def _refresh_cache(context, tree, chain, wrapper, operator):
                 nt.links.remove(link)
             nt.links.new(output, socket)
         nt["bp_out_bake_kinds"] = list(fresh_nt.get("bp_out_bake_kinds", ()))
-        nt["bp_cache_upstream_sig"] = upstream_signature(wrapper, chain=chain)
-        nt["bp_cache_uv_sig"] = uv_signature(context.active_object)
+        record_cache_signature(wrapper, chain, context.active_object, digests=digests)
         _discard_cache_tree(old_cache)
         return True
     finally:
@@ -637,5 +731,9 @@ def manage_all_caches(context, *, refresh, operator=None):
             ordered.extend(deferred)
             break
         nodes = deferred
-    outcomes = [_refresh_cache(context, tree, chain, node, operator) for tree, chain, node in ordered]
+    digests = {}
+    outcomes = [_refresh_cache(context, tree, chain, node, operator, digests) for tree, chain, node in ordered]
+    from .shader_stats import invalidate_cache
+
+    invalidate_cache()
     return all(outcomes)

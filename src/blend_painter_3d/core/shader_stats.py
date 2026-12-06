@@ -12,6 +12,9 @@ _UI_REPORT_CACHE: dict[tuple[int, int], tuple[int, int, "ShaderBudgetReport"]] =
 _TREE_EPOCH: int = 0
 _MESH_EPOCH: int = 0
 _CACHE_HANDLER_NAMES = ("load_pre", "load_post", "undo_post", "redo_post")
+_IMAGE_CHECK_INTERVAL = 2.0
+_UI_IMAGE_DIGESTS: dict[int, str | None] = {}
+_IMAGE_WATCHES = {}
 
 
 def mesh_geom_epoch() -> int:
@@ -47,6 +50,50 @@ class ShaderBudgetReport:
     tier: str = "SAFE"  # SAFE | MODERATE | HEAVY | RISK
     icon: str = "CHECKMARK"
     hint: str = "Light & fast for EEVEE"
+    has_cached_images: bool = False
+
+
+def watch_cached_images(context, material, obj):
+    area = context.area
+    if area is None or bpy.app.background:
+        return
+    _IMAGE_WATCHES[area.as_pointer()] = (material, obj)
+    if not bpy.app.timers.is_registered(_poll_cached_images):
+        bpy.app.timers.register(_poll_cached_images, first_interval=_IMAGE_CHECK_INTERVAL)
+
+
+def _poll_cached_images():
+    watched = _IMAGE_WATCHES.copy()
+    _IMAGE_WATCHES.clear()
+    _UI_IMAGE_DIGESTS.clear()
+    if not watched:
+        return None
+
+    inspected = set()
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            watch = watched.pop(area.as_pointer(), None)
+            if watch is None or area.type != "NODE_EDITOR" or not area.spaces.active.show_region_ui:
+                continue
+            material, obj = watch
+            try:
+                key = (material.session_uid, obj.session_uid if obj is not None else 0)
+                if key not in inspected:
+                    with bpy.context.temp_override(window=window, area=area):
+                        analyze_material(material, obj=obj, from_ui=True, _poll_images=True)
+                    inspected.add(key)
+            except ReferenceError:
+                continue
+            # A visible panel renews its watch on redraw. Closed panels stop polling.
+            area.tag_redraw()
+    return _IMAGE_CHECK_INTERVAL if inspected else None
+
+
+def _stop_image_polling():
+    _IMAGE_WATCHES.clear()
+    _UI_IMAGE_DIGESTS.clear()
+    if bpy.app.timers.is_registered(_poll_cached_images):
+        bpy.app.timers.unregister(_poll_cached_images)
 
 
 @persistent
@@ -54,6 +101,7 @@ def _on_history_or_load_clear_stats(_dummy=None) -> None:
     global _TREE_EPOCH, _MESH_EPOCH
     _STATS_CACHE.clear()
     _UI_REPORT_CACHE.clear()
+    _stop_image_polling()
     _TREE_EPOCH += 1
     _MESH_EPOCH += 1
 
@@ -81,6 +129,7 @@ def register_stats_handlers() -> None:
 
 
 def unregister_stats_handlers() -> None:
+    _stop_image_polling()
     for h_name in _CACHE_HANDLER_NAMES:
         h_list = getattr(bpy.app.handlers, h_name, None)
         if h_list is None:
@@ -489,6 +538,7 @@ def analyze_material(
     *,
     obj=None,
     from_ui: bool = False,
+    _poll_images: bool = False,
 ) -> ShaderBudgetReport:
     """Analyze material's reachable shader nodes with lightweight caching."""
     if material is None or material.node_tree is None:
@@ -501,7 +551,7 @@ def analyze_material(
         resolved_obj = active if active is not None and active.active_material == material else None
     obj_ptr = resolved_obj.as_pointer() if resolved_obj is not None else 0
 
-    if from_ui and not force:
+    if from_ui and not force and not _poll_images:
         ui_hit = _UI_REPORT_CACHE.get((ptr, obj_ptr))
         if ui_hit is not None and ui_hit[0] == _TREE_EPOCH and ui_hit[1] == _MESH_EPOCH:
             return ui_hit[2]
@@ -521,8 +571,15 @@ def analyze_material(
 
     caches = list(iter_cache_nodes(((nt, ()),), per_instance=True))
     uv = uv_signature(resolved_obj) if caches else ""
-    stale_cnt = sum(stale_cache(node, uv, chain=chain) for _tree, chain, node in caches)
-    report = replace(base_report, cache_count=len(caches), stale_cache_count=stale_cnt)
+    digests = _UI_IMAGE_DIGESTS if from_ui else {}
+    dependencies = set()
+    stale_cnt = sum(
+        stale_cache(node, uv, chain=chain, digests=digests,
+                    read_images=_poll_images or not from_ui, dependencies=dependencies)
+        for _tree, chain, node in caches
+    )
+    report = replace(base_report, cache_count=len(caches), stale_cache_count=stale_cnt,
+                     has_cached_images=bool(dependencies))
     if from_ui:
         if len(_UI_REPORT_CACHE) >= 128:
             _UI_REPORT_CACHE.pop(next(iter(_UI_REPORT_CACHE)))
@@ -535,5 +592,6 @@ def invalidate_cache() -> None:
     global _TREE_EPOCH, _MESH_EPOCH
     _STATS_CACHE.clear()
     _UI_REPORT_CACHE.clear()
+    _UI_IMAGE_DIGESTS.clear()
     _TREE_EPOCH += 1
     _MESH_EPOCH += 1

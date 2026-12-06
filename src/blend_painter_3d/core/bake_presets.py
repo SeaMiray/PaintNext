@@ -589,6 +589,8 @@ def _default_val_key(sock: bpy.types.NodeSocket):
 def _node_feature_socket_sig(
     node: bpy.types.Node,
     in_links: dict[int, bpy.types.NodeLink] | None = None,
+    *,
+    include_image: bool = True,
 ) -> tuple:
     ntype = node.type
     parts: list = []
@@ -630,7 +632,7 @@ def _node_feature_socket_sig(
             parts.append((attr, getattr(node, attr)))
 
     img = getattr(node, "image", None)
-    if img is not None:
+    if include_image and img is not None:
         parts.append(("image", img.name, img.colorspace_settings.name if hasattr(img, "colorspace_settings") else ""))
 
     for idx, s in enumerate(node.inputs):

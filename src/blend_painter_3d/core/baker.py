@@ -5298,9 +5298,10 @@ def _collect_material_udim_tiles(
 
 def cache_selected_node(
     context: bpy.types.Context, operator=None, *, _tree=None, _chain=None, _force_normal_indices=None,
+    _image_digests=None,
 ) -> bool:
     """Bake selected procedural node outputs into a packed, reversible texture cache group."""
-    from .cache_management import constant_output, resolve_constant_vector_or_color, upstream_signature, uv_signature
+    from .cache_management import constant_output, record_cache_signature, resolve_constant_vector_or_color
     from .context_utils import is_id_editable
     from .node_viewer import restore_all_solo_previews
 
@@ -5742,8 +5743,7 @@ def cache_selected_node(
         wrapper_nt["bp_anim_park_prefix"] = park_prefix
 
     tree.nodes.remove(target_node)
-    wrapper_nt["bp_cache_upstream_sig"] = upstream_signature(wrapper_node, chain=chain)
-    wrapper_nt["bp_cache_uv_sig"] = uv_signature(obj)
+    record_cache_signature(wrapper_node, chain, obj, digests=_image_digests)
     wrapper_node.select = True
     tree.nodes.active = wrapper_node
 

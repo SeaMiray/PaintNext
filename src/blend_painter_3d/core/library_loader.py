@@ -148,6 +148,25 @@ _STRUCT_NODE_ATTRS = (
 _IMG_NUMERIC_SUFFIX_RE = re.compile(r"\.\d{3}$")
 
 
+def _nodes_reaching_group_output(tree):
+    outputs = [node for node in tree.nodes if node.type == "GROUP_OUTPUT"]
+    if not outputs:
+        return set()
+    output = next((node for node in outputs if node.is_active_output), outputs[0])
+    upstream = {}
+    for link in tree.links:
+        if link.is_valid and not link.is_muted:
+            upstream.setdefault(link.to_node, []).append(link.from_node)
+    seen = set()
+    pending = [output]
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(upstream.get(node, ()))
+    return seen
+
+
 def _hashable_val(val):
     if val is None or isinstance(val, (bool, int, str)):
         return val
@@ -165,8 +184,10 @@ def _compute_library_group_hash(
     ng: bpy.types.NodeTree,
     memo: dict[int, str] | None = None,
     visiting: set[int] | None = None,
+    *,
+    image_key=None,
 ) -> str:
-    """Compute a deterministic bottom-up structural hash detecting any edit to a library node group."""
+    """Hash a library group, or its reachable shader graph when given a cache image key."""
     ptr = ng.as_pointer()
     if memo is None:
         memo = {}
@@ -192,14 +213,34 @@ def _compute_library_group_hash(
         for it in ng.interface.items_tree
     ]
 
+    if image_key is None:
+        nodes = sorted(ng.nodes, key=lambda node: (node.name, node.bl_idname))
+    else:
+        reachable = _nodes_reaching_group_output(ng)
+        nodes = [node for node in ng.nodes if node in reachable]
+    node_keys = {node: node.name if image_key is None else str(index) for index, node in enumerate(nodes)}
+    path_keys = {node.path_from_id(): node_keys[node] for node in nodes} if image_key is not None else {}
+
+    def driver_path(path):
+        if not path.startswith('nodes["') or not path_keys:
+            return path
+        match = re.match(r'nodes\["(?:[^"\\]|\\.)*"\]', path)
+        if match and match[0] in path_keys:
+            return f"nodes[{path_keys[match[0]]}]{path[match.end():]}"
+        return path
+
     node_sigs = []
-    for n in sorted(ng.nodes, key=lambda x: (x.name, x.bl_idname)):
+    for n in nodes:
         child_h = ""
         if n.type == "GROUP":
             nt = getattr(n, "node_tree", None)
-            child_h = _compute_library_group_hash(nt, memo, visiting) if nt is not None else "NONE"
+            child_h = _compute_library_group_hash(nt, memo, visiting, image_key=image_key) if nt is not None else "NONE"
         img_sig = ""
-        if n.type == "TEX_IMAGE":
+        if image_key is not None:
+            im = getattr(n, "image", None)
+            if im is not None:
+                img_sig = image_key(im)
+        elif n.type == "TEX_IMAGE":
             im = getattr(n, "image", None)
             if im is not None:
                 cspace = getattr(getattr(im, "colorspace_settings", None), "name", "")
@@ -252,10 +293,10 @@ def _compute_library_group_hash(
         )
         node_sigs.append(
             (
-                n.name,
+                node_keys[n],
                 n.bl_idname,
                 bool(n.mute),
-                bool(n.hide),
+                bool(n.hide) if image_key is None else False,
                 child_h,
                 img_sig,
                 obj_sig,
@@ -269,14 +310,15 @@ def _compute_library_group_hash(
 
     link_sigs = sorted(
         (
-            lk.from_node.name if lk.from_node else "",
+            node_keys.get(lk.from_node, ""),
             getattr(lk.from_socket, "identifier", "") if lk.from_socket else "",
-            lk.to_node.name if lk.to_node else "",
+            node_keys.get(lk.to_node, ""),
             getattr(lk.to_socket, "identifier", "") if lk.to_socket else "",
             bool(lk.is_muted),
             bool(getattr(lk, "is_valid", True)),
         )
         for lk in ng.links
+        if image_key is None or (lk.from_node in node_keys and lk.to_node in node_keys)
     )
 
     anim = getattr(ng, "animation_data", None)
@@ -293,7 +335,7 @@ def _compute_library_group_hash(
                     [
                         (
                             t.id.name if getattr(t, "id", None) is not None else "",
-                            getattr(t, "data_path", ""),
+                            driver_path(t.data_path) if t.id == ng else getattr(t, "data_path", ""),
                             getattr(t, "transform_type", ""),
                             getattr(t, "transform_space", ""),
                         )
@@ -302,7 +344,7 @@ def _compute_library_group_hash(
                 )
                 for v in drv.variables
             ]
-            driver_sigs.append((fc.data_path, int(fc.array_index), drv.type, drv.expression, vars_sig))
+            driver_sigs.append((driver_path(fc.data_path), int(fc.array_index), drv.type, drv.expression, vars_sig))
         driver_sigs.sort()
 
     payload = json.dumps(

@@ -532,7 +532,9 @@ def _match_temp_image_colorspace(tmp_im: bpy.types.Image, src_img: bpy.types.Ima
             pass
 
 
-def _read_udim_tiles_via_copy(img: bpy.types.Image, tile_nums: list[int]) -> dict[int, tuple[np.ndarray, int, int]]:
+def _read_udim_tiles_via_copy(
+    img: bpy.types.Image, tile_nums: list[int], *, live=False,
+) -> dict[int, tuple[np.ndarray, int, int]]:
     """Export a copy of a TILED image to a temporary folder to extract the requested tiles."""
     existing = {int(t.number) for t in getattr(img, "tiles", ())}
     wanted = [int(t) for t in tile_nums if int(t) in existing]
@@ -546,7 +548,7 @@ def _read_udim_tiles_via_copy(img: bpy.types.Image, tile_nums: list[int]) -> dic
     fmt = "OPEN_EXR" if is_float else "PNG"
     ext = "exr" if is_float else "png"
     sc = getattr(bpy.context, "scene", None) or (bpy.data.scenes[0] if bpy.data.scenes else None)
-    iset = sc.render.image_settings if sc is not None else None
+    iset = sc.render.image_settings if sc is not None and not live else None
     prev_iset = (
         (iset.file_format, iset.color_mode, iset.color_depth, iset.exr_codec)
         if iset is not None
@@ -555,29 +557,34 @@ def _read_udim_tiles_via_copy(img: bpy.types.Image, tile_nums: list[int]) -> dic
     try:
         with tempfile.TemporaryDirectory(prefix="bp_udim_sample_") as td:
             tmp_dir = Path(td)
-            copy_im = img.copy()
-            if (
-                not getattr(copy_im, "is_dirty", False)
-                and not getattr(copy_im, "has_data", False)
-                and not getattr(copy_im, "packed_files", ())
-            ):
+            target = str(tmp_dir / f"udim_tile.<UDIM>.{ext}")
+            if live:
+                # Copying a Blender image datablock does not reliably copy unsaved tiles.
+                # Saving the live buffers as a copy keeps the original paths and dirty state.
+                original_format = img.file_format
                 try:
-                    copy_im.pack()
-                except RuntimeError:
-                    pass
-            if iset is not None:
-                if is_float:
-                    iset.file_format = "OPEN_EXR"
+                    if original_format != fmt:
+                        img.file_format = fmt
+                    img.save(filepath=target, save_copy=True)
+                finally:
+                    if img.file_format != original_format:
+                        img.file_format = original_format
+            else:
+                copy_im = img.copy()
+                if not (copy_im.is_dirty or copy_im.has_data or copy_im.packed_files):
+                    try:
+                        copy_im.pack()
+                    except RuntimeError:
+                        pass
+                if iset is not None:
+                    iset.file_format = fmt
                     iset.color_mode = "RGBA"
-                    iset.color_depth = "32"
-                    iset.exr_codec = "ZIP"
-                else:
-                    iset.file_format = "PNG"
-                    iset.color_mode = "RGBA"
-                    iset.color_depth = "16"
-            copy_im.filepath_raw = str(tmp_dir / f"udim_tile.<UDIM>.{ext}")
-            copy_im.file_format = fmt
-            copy_im.save()
+                    iset.color_depth = "32" if is_float else "16"
+                    if is_float:
+                        iset.exr_codec = "ZIP"
+                copy_im.filepath_raw = target
+                copy_im.file_format = fmt
+                copy_im.save()
             for tnum in wanted:
                 tile_fp = tmp_dir / f"udim_tile.{tnum}.{ext}"
                 if tile_fp.exists() and tile_fp.is_file():
@@ -662,7 +669,9 @@ def read_udim_tile_rgba(img: bpy.types.Image, tile_num: int) -> tuple[np.ndarray
     return None
 
 
-def read_all_udim_tiles_rgba(img: bpy.types.Image, tile_nums: list[int]) -> dict[int, tuple[np.ndarray, int, int]] | None:
+def read_all_udim_tiles_rgba(
+    img: bpy.types.Image, tile_nums: list[int], *, live=False,
+) -> dict[int, tuple[np.ndarray, int, int]] | None:
     """Read RGBA pixels for every tile in `tile_nums`, returning `None` if any requested tile fails."""
     if not tile_nums:
         return {}
@@ -670,6 +679,9 @@ def read_all_udim_tiles_rgba(img: bpy.types.Image, tile_nums: list[int]) -> dict
     wanted = sorted({int(t) for t in tile_nums})
     if not {tile.number for tile in img.tiles}.issuperset(wanted):
         return None
+    if live:
+        tiles = _read_udim_tiles_via_copy(img, wanted, live=True)
+        return tiles if len(tiles) == len(wanted) else None
     results: dict[int, tuple[np.ndarray, int, int]] = {}
     is_dirty = bool(getattr(img, "is_dirty", False))
 

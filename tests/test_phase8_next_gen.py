@@ -423,6 +423,152 @@ def test_freeze():
     print("[PASS] Freeze only varying channels, stale state, refresh, live bake bypass and eight-link restore")
 
 
+def test_freeze_image_changes(directory):
+    from unittest.mock import patch
+
+    obj, mat, tree = _object_with_material("Freeze Painted Image")
+    _configure_bake(directory, "color")
+    layer = node_builders.instantiate_core_node(tree, "BP_LAYER")
+    connections.connect_to_bsdf(tree, layer, tree.nodes["Principled BSDF"])
+    nested = bpy.data.node_groups.new("Cache image fixture", "ShaderNodeTree")
+    nested.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    output = nested.nodes.new("NodeGroupOutput")
+    texture = nested.nodes.new("ShaderNodeTexImage")
+    nested.links.new(texture.outputs["Color"], output.inputs["Color"])
+    group = tree.nodes.new("ShaderNodeGroup")
+    group.node_tree = nested
+    tree.links.new(group.outputs["Color"], layer.inputs["Color"])
+    source_path = directory / "cache-mask.png"
+    _const_png(source_path, (0.2, 0.2, 0.2, 1))
+    image = bpy.data.images.load(str(source_path))
+    image.colorspace_settings.name = "Non-Color"
+    texture.image = image
+    _activate(tree, layer)
+    assert baker.cache_selected_node(bpy.context)
+    wrapper = tree.nodes.active
+
+    def ui_count():
+        shader_stats._UI_IMAGE_DIGESTS.clear()
+        return shader_stats.analyze_material(mat, obj=obj, from_ui=True, _poll_images=True).stale_cache_count
+
+    def baked_mean():
+        source = wrapper.node_tree.nodes["BP_Cache_Source"].node_tree
+        baked = next(node.image for node in source.nodes if node.type == "TEX_IMAGE")
+        data = np.empty(len(baked.pixels), dtype=np.float32)
+        baked.pixels.foreach_get(data)
+        return data[::4].mean()
+
+    assert ui_count() == 0
+    group.name = "Renamed image group"
+    texture.name = 'Renamed "image" node'
+    assert ui_count() == 0
+    disconnected = nested.nodes.new("ShaderNodeTexImage")
+    disconnected.image = bpy.data.images.load(str(source_path), check_existing=False)
+    disconnected.image.filepath = str(directory / "missing-disconnected-image.png")
+    disconnected.image.reload()
+    assert ui_count() == 0
+    previous = baked_mean()
+    for new_value in (0.5, 0.8):
+        image.pixels.foreach_set(np.tile(np.array([new_value, new_value, new_value, 1], dtype=np.float32), 64))
+        image.update()
+        assert ui_count() == 1
+        assert shader_stats.analyze_material(mat, obj=obj, from_ui=True).stale_cache_count == 1
+        assert bpy.ops.bp.cache_refresh_all() == {"FINISHED"}
+        assert ui_count() == 0
+        current = baked_mean()
+        assert current > previous + 0.1, (previous, current)
+        previous = current
+
+    _const_png(source_path, (0.1, 0.1, 0.1, 1))
+    image.reload()
+    assert ui_count() == 1
+    with patch.object(baker, "cache_selected_node", return_value=False):
+        assert not cache_management.manage_all_caches(bpy.context, refresh=True)
+    assert ui_count() == 1 and baked_mean() == previous
+
+    # Legacy image caches must request one explicit refresh.
+    del wrapper.node_tree["bp_cache_sig_version"]
+    assert ui_count() == 1
+    assert bpy.ops.bp.cache_refresh_all() == {"FINISHED"}
+    assert ui_count() == 0 and baked_mean() < previous - 0.1
+    previous = baked_mean()
+    bake_cache = baker.cache_selected_node
+
+    def bake_then_lose_image(*args, **kwargs):
+        result = bake_cache(*args, **kwargs)
+        source_path.unlink()
+        image.reload()
+        return result
+
+    with patch.object(baker, "cache_selected_node", side_effect=bake_then_lose_image):
+        assert not cache_management.manage_all_caches(bpy.context, refresh=True)
+    assert ui_count() == 1
+    assert not cache_management.manage_all_caches(bpy.context, refresh=True)
+    assert baked_mean() == previous
+    _const_png(source_path, (0.1, 0.1, 0.1, 1))
+    image.reload()
+    assert ui_count() == 0
+
+    file = directory / "smart-cache-reopen.blend"
+    bpy.data.libraries.write(str(file), {obj})
+    with bpy.data.libraries.load(str(file)) as (available, loaded):
+        loaded.objects = [obj.name]
+    loaded_obj = loaded.objects[0]
+    assert shader_stats.analyze_material(loaded_obj.active_material, obj=loaded_obj).stale_cache_count == 0
+    bpy.data.objects.remove(loaded_obj)
+
+    before = obj.data.uv_layers.active.uv[0].vector.copy()
+    obj.data.uv_layers.active.uv[0].vector.x += 0.125
+    assert ui_count() == 1
+    obj.data.uv_layers.active.uv[0].vector = before
+    assert ui_count() == 0
+    rgb = nested.nodes.new("ShaderNodeRGB")
+    nested.links.new(rgb.outputs[0], output.inputs["Color"])
+    assert ui_count() == 1
+    print("[PASS] Smart Cache image paint, reload, rename, failed refresh, saved signature, UV and rewire")
+
+
+def test_cache_live_udim():
+    area = bpy.context.screen.areas[0]
+    previous_type = area.type
+    obj, mat, tree = _object_with_material("Freeze UDIM Image")
+    bpy.context.scene.bp_props.map_size = "256"
+    image = bpy.data.images.new("Cache UDIM fixture", 4, 4, tiled=True)
+    image.tiles.new(1002)
+    try:
+        area.type = "IMAGE_EDITOR"
+        area.spaces.active.image = image
+        with bpy.context.temp_override(area=area):
+            for index in (0, 1):
+                image.tiles.active_index = index
+                assert bpy.ops.image.tile_fill(color=(0.2, 0, 0, 1), width=4, height=4) == {"FINISHED"}
+
+        texture = tree.nodes.new("ShaderNodeTexImage")
+        texture.image = image
+        tree.links.new(texture.outputs["Color"], tree.nodes["Principled BSDF"].inputs["Base Color"])
+        _activate(tree, texture)
+        assert baker.cache_selected_node(bpy.context)
+        wrapper = tree.nodes.active
+        state = (image.filepath_raw, image.file_format, image.is_dirty, image.tiles.active_index)
+        assert not cache_management.stale_cache(wrapper)
+        assert state == (image.filepath_raw, image.file_format, image.is_dirty, image.tiles.active_index)
+        area.spaces.active.image = image
+        with bpy.context.temp_override(area=area):
+            assert image.tiles.active.number == 1002
+            assert bpy.ops.image.tile_fill(color=(0.8, 0, 0, 1), width=4, height=4) == {"FINISHED"}
+        # Tile Fill generates the new contents without marking the image dirty.
+        # Set the paint dirty flag while preserving all pixels in tile 1001.
+        image.pixels[0] = image.pixels[0]
+        image.update()
+        assert image.is_dirty
+        assert cache_management.stale_cache(wrapper)
+        assert bpy.ops.bp.cache_refresh_all() == {"FINISHED"}
+        assert not cache_management.stale_cache(wrapper)
+    finally:
+        area.type = previous_type
+    print("[PASS] Smart Cache detects unsaved changes on UDIM tile 1002")
+
+
 def test_cache_normal_refresh():
     obj, mat, tree = _object_with_material("Cache normal refresh")
     props = bpy.context.scene.bp_props
@@ -2467,6 +2613,8 @@ def run_tests():
             test_live_curvature()
             test_decals(directory)
             test_freeze()
+            test_freeze_image_changes(directory)
+            test_cache_live_udim()
             test_cache_normal_refresh()
             test_step_bake(directory)
             test_slot_regressions()

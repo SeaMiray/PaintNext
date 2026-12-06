@@ -82,7 +82,10 @@ class BP_PT_ShaderPreview(Panel):
         if mat is None:
             return
 
-        report = shader_stats.analyze_material(mat, obj=getattr(context, "active_object", None), from_ui=True)
+        obj = getattr(context, "active_object", None)
+        report = shader_stats.analyze_material(mat, obj=obj, from_ui=True)
+        if report.has_cached_images:
+            shader_stats.watch_cached_images(context, mat, obj)
         box = layout.box()
         hdr = box.row(align=True)
         hdr.label(text=f"EEVEE Budget: {report.tier}", icon=report.icon)
