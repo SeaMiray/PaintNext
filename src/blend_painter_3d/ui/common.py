@@ -40,20 +40,42 @@ def draw_live_curvature(layout, context):
     layout.operator("bp.smart_weathering", text="Smart Weathering", icon="MOD_SMOOTH")
 
 
+class BP_MT_ChannelViewer(bpy.types.Menu):
+    bl_idname = "BP_MT_ChannelViewer"
+    bl_label = "View Channel"
+
+    def draw(self, context):
+        from ..core.node_viewer import CHANNEL_ITEMS
+
+        props = get_scene_props(context)
+        for mode, label, _description in CHANNEL_ITEMS:
+            op = self.layout.operator("bp.channel_inspector", text=label)
+            op.mode = mode
+            op.clip_check = bool(props and props.viewer_clip_check)
+
+
 def draw_channel_viewer(layout, context):
     from ..core.context_utils import get_active_material
-    from ..core.node_viewer import preview_mode
+    from ..core.node_viewer import preview_info
 
     mat = get_active_material(context)
     if mat is None:
         return
-    mode = preview_mode(mat)
-    column = layout.column(align=True)
-    column.operator_menu_enum("bp.channel_inspector", "mode", text="View Channel", icon="HIDE_OFF")
+    mode, node, output = preview_info(mat)
+    props = get_scene_props(context)
+    row = layout.row(align=True)
+    row.menu("BP_MT_ChannelViewer", icon="HIDE_OFF")
+    if props is not None:
+        row.prop(props, "viewer_clip_check", toggle=True)
+    clip_check = bool(props and props.viewer_clip_check)
     if mode == "SOLO":
-        column.operator("bp.solo_node", text="Solo: ON · Exit", icon="X").exit_preview = True
+        op = layout.operator("bp.solo_node", text=f"Solo: {node}.{output} · Exit", icon="X")
+        op.exit_preview = True
+        op.clip_check = clip_check
     elif mode:
-        column.operator("bp.channel_inspector", text="Exit Channel View", icon="X").mode = "MATERIAL"
+        op = layout.operator("bp.channel_inspector", text="Exit Channel View", icon="X")
+        op.mode = "MATERIAL"
+        op.clip_check = clip_check
 
 
 def draw_preview_switcher(layout: bpy.types.UILayout, context: bpy.types.Context) -> None:

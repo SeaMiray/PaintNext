@@ -27,6 +27,7 @@ from .decal_ops import (
 from .library_ops import (
     BP_OT_ClearLibrarySearch,
     BP_OT_EnableAllCategories,
+    BP_OT_GenerateBuiltinThumbs,
     BP_OT_RefreshNodeLibrary,
     BP_OT_ToggleFavorite,
 )
@@ -101,6 +102,7 @@ OPERATOR_CLASSES: tuple[type, ...] = (
     BP_OT_ClearLibrarySearch,
     BP_OT_ToggleFavorite,
     BP_OT_EnableAllCategories,
+    BP_OT_GenerateBuiltinThumbs,
     BP_OT_RefreshNodeLibrary,
     BP_OT_AddNode,
     BP_OT_SwapLayers,

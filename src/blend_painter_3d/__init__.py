@@ -125,12 +125,14 @@ def register() -> None:
 def unregister() -> None:
     from .core.decal_placer import cancel_active_placements
     from .operators.bevel_ops import cancel_active_bevel_repairs
+    from .operators.library_ops import cancel_builtin_thumb_generation
     from .operators.mask_ops import cancel_active_id_pickers
 
     cancel_active_bakes()
     set_bake_handlers(False)
     cancel_active_placements()
     cancel_active_bevel_repairs()
+    cancel_builtin_thumb_generation()
     cancel_active_id_pickers()
     unregister_legacy_bake_handlers()
     unregister_stats_handlers()

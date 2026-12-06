@@ -928,3 +928,12 @@ def build_builtin_utility_group(group_name: str) -> bpy.types.ShaderNodeTree:
     if builder is None:
         raise KeyError(f"Unknown built-in utility node group: '{group_name}'")
     return builder()
+
+
+from .grunge_presets import GRUNGE_PRESETS_BUILDERS, GRUNGE_PRESETS_SPECS
+from .pattern_presets import PATTERN_PRESETS_BUILDERS, PATTERN_PRESETS_SPECS
+
+BUILTIN_UTILITY_SPECS.update(GRUNGE_PRESETS_SPECS)
+BUILTIN_UTILITY_SPECS.update(PATTERN_PRESETS_SPECS)
+_BUILDERS.update(GRUNGE_PRESETS_BUILDERS)
+_BUILDERS.update(PATTERN_PRESETS_BUILDERS)

@@ -7,6 +7,7 @@ from bpy.types import Menu
 
 from ..core.context_utils import (
     get_addon_preferences,
+    get_scene_props,
     list_mesh_mask_attributes,
 )
 from ..core.previews import get_ui_icon_id, icon_kw
@@ -213,7 +214,10 @@ class BP_MT_PieMenu(Menu):
         bcol.menu("BP_MT_MetalColorsMenu", text="Metal Colors", icon="TRIA_RIGHT")
         bcol.menu("BP_MT_AutoFrameMenu", text="Auto-Frame", icon="TRIA_RIGHT")
         bcol.operator("bp.add_node", text="Color Ramp").preset_type = "COLOR_RAMP"
-        bcol.operator("bp.solo_node", text="Solo", icon="HIDE_OFF")
+        props = get_scene_props(context)
+        bcol.operator("bp.solo_node", text="Solo", icon="HIDE_OFF").clip_check = bool(
+            props and props.viewer_clip_check
+        )
         bcol.separator(factor=0.5)
         if context.scene.render.engine == "CYCLES":
             bcol.operator("bp.toggle_preview", text="Preview: EEVEE Fast", **icon_kw("bp_preview_eevee", "SHADING_TEXTURE"))

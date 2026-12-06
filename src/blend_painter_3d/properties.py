@@ -541,7 +541,19 @@ def _on_user_layer_filter_changed(self, context):
         pass
 
 
+def _on_viewer_clip_check(self, context):
+    from .core.node_viewer import refresh_clip_check
+
+    refresh_clip_check(context, self.viewer_clip_check)
+
+
 class BPSceneProps(bpy.types.PropertyGroup):
+    viewer_clip_check: BoolProperty(
+        name="Clip Check",
+        description="Highlight clipped values in the active viewer",
+        default=False,
+        update=_on_viewer_clip_check,
+    )
     user_asset_mode: EnumProperty(
         name="Saved Assets",
         items=(("MATERIALS", "Materials", "Browse saved materials"),

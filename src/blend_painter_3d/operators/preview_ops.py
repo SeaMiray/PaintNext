@@ -6,7 +6,15 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty
 from bpy.types import Operator
 
+from ..core.context_utils import get_scene_props
 from ..core.node_viewer import CHANNEL_ITEMS
+
+
+def _viewer_clip_check(operator, context):
+    if operator.properties.is_property_set("clip_check"):
+        return operator.clip_check
+    props = get_scene_props(context)
+    return bool(props and props.viewer_clip_check)
 
 
 class BP_OT_SwitchPreview(Operator):
@@ -68,7 +76,7 @@ class BP_OT_RefreshShaderBudget(Operator):
         return {"FINISHED"}
 
 class BP_OT_SoloNode(Operator):
-    """Toggle a temporary preview of the selected shader node"""
+    """Preview the selected shader node and cycle through its outputs"""
 
     bl_idname = "bp.solo_node"
     bl_label = "Solo Node"
@@ -105,7 +113,8 @@ class BP_OT_SoloNode(Operator):
 
         mode = "MATERIAL" if self.exit_preview else "SOLO"
         try:
-            return {"FINISHED"} if set_preview(context, mode, node=node, clip_check=self.clip_check) else {"CANCELLED"}
+            applied = set_preview(context, mode, node=node, clip_check=_viewer_clip_check(self, context))
+            return {"FINISHED"} if applied else {"CANCELLED"}
         except RuntimeError as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
@@ -118,12 +127,14 @@ class BP_OT_ChannelInspector(Operator):
     bl_label = "Channel Inspector"
 
     mode: EnumProperty(name="Channel", items=CHANNEL_ITEMS, default="MATERIAL", options={"SKIP_SAVE"})
+    clip_check: BoolProperty(name="Clip Check", default=False, options={"SKIP_SAVE"})
 
     def execute(self, context):
         from ..core.node_viewer import set_preview
 
         try:
-            return {"FINISHED"} if set_preview(context, self.mode) else {"CANCELLED"}
+            applied = set_preview(context, self.mode, clip_check=_viewer_clip_check(self, context))
+            return {"FINISHED"} if applied else {"CANCELLED"}
         except RuntimeError as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}

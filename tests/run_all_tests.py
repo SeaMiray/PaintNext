@@ -25,6 +25,7 @@ PHASE_TESTS = (
     "test_phase6_library_presets.py",
     "test_phase7_masks_paint.py",
     "test_phase8_next_gen.py",
+    "test_codex_improvements.py",
 )
 
 

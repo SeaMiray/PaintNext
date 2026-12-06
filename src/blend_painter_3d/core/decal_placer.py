@@ -17,8 +17,8 @@ from .context_utils import get_active_material, get_edit_node_tree
 _ACTIVE_PLACEMENTS = set()
 
 
-def projector_matrix(location, normal, spin, scale):
-    """Build a right-handed frame with local Z aligned to the hit normal."""
+def projector_matrix(location, normal, spin, scale, *, flip_x=False, flip_y=False):
+    """Build a surface-aligned frame, optionally mirroring either in-plane axis."""
     z_axis = Vector(normal).normalized()
     if not z_axis.length_squared:
         raise ValueError("Cannot place a decal on a zero-length surface normal")
@@ -27,6 +27,9 @@ def projector_matrix(location, normal, spin, scale):
     y_axis = z_axis.cross(x_axis).normalized()
     frame = Matrix((x_axis, y_axis, z_axis)).transposed()
     rotate = Quaternion(z_axis, spin).to_matrix()
+    if flip_x or flip_y:
+        x, y, z = (abs(value) for value in scale)
+        scale = (-x if flip_x else x, -y if flip_y else y, z)
     matrix = (rotate @ frame @ Matrix.Diagonal(Vector(scale))).to_4x4()
     matrix.translation = location
     return matrix
@@ -131,45 +134,101 @@ def _redraw(context):
                 area.tag_redraw()
 
 
-def _draw_outline(placement):
-    try:
-        matrix = placement.empty.matrix_world
-    except ReferenceError:
-        return
-    corners = [matrix @ Vector((x, y, 0.0)) for x, y in
-               ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))]
+def build_projection_box_geometry(matrix, depth_front, depth_back, scale):
+    """Return world-space vertices and cage/detail line indices for a decal projector."""
+    corners = ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))
+    vertices = [
+        matrix @ Vector((x, y, depth))
+        for depth in (0.0, depth_front, -depth_back)
+        for x, y in corners
+    ]
+    frame = ((0, 1), (1, 2), (2, 3), (3, 0))
+    cage = tuple((a + offset, b + offset) for offset in (4, 8) for a, b in frame)
+    cage += tuple((corner + offset, corner) for offset in (4, 8) for corner in range(4))
     origin = matrix.translation
     normal = matrix.to_3x3().col[2].normalized()
-    scale = max(0.05, max(placement.scale[:2]) * 0.36)
-    tip = origin + normal * scale
-    side = matrix.to_3x3().col[0].normalized() * scale * 0.15
-    arrow_base = origin + normal * scale * 0.72
-    vertices = [*corners, origin, tip, arrow_base + side, arrow_base - side]
+    length = max(0.05, max(abs(scale[0]), abs(scale[1])) * 0.36)
+    tip = origin + normal * length
+    side = matrix.to_3x3().col[0].normalized() * length * 0.15
+    arrow_base = origin + normal * length * 0.72
+    vertices.extend((origin, tip, arrow_base + side, arrow_base - side))
+    vertices.extend(matrix @ Vector(p) for p in ((0.50, 0.22, 0.0), (0.35, 0.22, 0.0)))
+    return tuple(vertices), cage, frame + ((12, 13), (13, 14), (13, 15), (16, 17))
+
+
+def _placement_depth(placement, name):
+    if name in placement.depth:
+        return placement.depth[name]
+    node = getattr(placement, "node", None)
+    socket = node.inputs.get(name) if node is not None else None
+    return socket.default_value if socket is not None else 0.5
+
+
+def format_placement_hud_lines(placement) -> tuple[str, ...]:
+    front = _placement_depth(placement, "Depth Front")
+    back = _placement_depth(placement, "Depth Back")
+    size_x, size_y = placement.scale[:2]
+    lines = [
+        f"Size: {size_x:.2f} x {size_y:.2f}",
+        f"Spin: {math.degrees(placement.spin):+.0f} deg",
+        f"Depth: +{front:.2f} / -{back:.2f}",
+    ]
+    flip = ("X" if placement.flip_x else "") + ("Y" if placement.flip_y else "")
+    if flip:
+        lines.append(f"Flip: {flip}")
+    if placement.stamps:
+        lines.append(f"Stamps: {placement.stamps}")
+    return tuple(lines)
+
+
+def _draw_outline(placement):
+    try:
+        vertices, cage, detail = build_projection_box_geometry(
+            placement.empty.matrix_world,
+            _placement_depth(placement, "Depth Front"),
+            _placement_depth(placement, "Depth Back"),
+            placement.scale,
+        )
+    except ReferenceError:
+        return
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-    geometry = batch_for_shader(shader, "LINES", {"pos": vertices},
-                                indices=((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (5, 7)))
-    shader.bind()
-    shader.uniform_float("color", (0.18, 0.9, 1.0, 1.0))
-    geometry.draw(shader)
+    gpu.state.blend_set("ALPHA")
+    try:
+        shader.bind()
+        for indices, alpha in ((cage, 0.42), (detail, 1.0)):
+            geometry = batch_for_shader(shader, "LINES", {"pos": vertices}, indices=indices)
+            shader.uniform_float("color", (0.18, 0.9, 1.0, alpha))
+            geometry.draw(shader)
+    finally:
+        gpu.state.blend_set("NONE")
 
 
 def _draw_hud(placement):
-    region = bpy.context.region
+    context = bpy.context
+    region = context.region
     if region is None:
         return
-    zoom = bpy.context.preferences.system.ui_scale or 1.0
+    zoom = context.preferences.system.ui_scale or 1.0
     lines = (
         "Place Decal" + (f" · {placement.drag}" if placement.drag else ""),
         "Wheel / S   Size",
         "Ctrl + Wheel / R   Spin",
         "Alt + Wheel / D   Depth",
+        "X / Y   Flip   ·   0 / Alt + R   Reset Spin",
         "Shift   Fine   ·   Ctrl + Click   Stamp",
         "Click / Enter   Place   ·   Esc   Cancel",
+        *format_placement_hud_lines(placement),
     )
     font = 0
     blf.size(font, round(13 * zoom))
-    x, y, pad, line_height = 18 * zoom, 24 * zoom, 10 * zoom, 20 * zoom
-    width = min(region.width - 2 * x, max(blf.dimensions(font, line)[0] for line in lines) + 2 * pad)
+    margin, y, pad, line_height = 18 * zoom, 24 * zoom, 10 * zoom, 20 * zoom
+    toolbar_right = max(
+        (toolbar.x + toolbar.width for toolbar in context.area.regions
+         if toolbar.type == "TOOLS" and toolbar.width > 1),
+        default=region.x,
+    ) if context.area is not None else region.x
+    x = margin + max(0, toolbar_right - region.x)
+    width = min(region.width - x - margin, max(blf.dimensions(font, line)[0] for line in lines) + 2 * pad)
     if width <= pad:
         return
     height = line_height * len(lines) + pad
@@ -193,6 +252,40 @@ def _draw_hud(placement):
             blf.draw(font, line)
     finally:
         blf.disable(font, blf.CLIPPING)
+
+
+def _rotation_channel(empty):
+    return {
+        "QUATERNION": "rotation_quaternion",
+        "AXIS_ANGLE": "rotation_axis_angle",
+    }.get(empty.rotation_mode, "rotation_euler")
+
+
+def _preserve_flip_axes(empty, flip_x, flip_y):
+    """Choose signed scale channels while preserving Blender's assigned matrix."""
+    x, y, z = empty.scale
+    signed_x = -abs(x) if flip_x else abs(x)
+    signed_y = -abs(y) if flip_y else abs(y)
+    change_x = -1 if x * signed_x < 0 else 1
+    change_y = -1 if y * signed_y < 0 else 1
+    change_z = change_x * change_y
+    if change_x == change_y == 1:
+        return
+    channel = _rotation_channel(empty)
+    current = getattr(empty, channel)
+    if channel == "rotation_axis_angle":
+        rotation = Quaternion(current[1:], current[0])
+    else:
+        rotation = current.copy() if channel == "rotation_quaternion" else current.to_quaternion()
+    rotated = rotation @ Matrix.Diagonal(Vector((change_x, change_y, change_z))).to_quaternion()
+    if channel == "rotation_axis_angle":
+        axis, angle = rotated.to_axis_angle()
+        empty.rotation_axis_angle = (angle, *axis)
+    elif channel == "rotation_quaternion":
+        empty.rotation_quaternion = rotated
+    else:
+        empty.rotation_euler = rotated.to_euler(empty.rotation_mode, current)
+    empty.scale = (signed_x, signed_y, z * change_z)
 
 
 class DecalPlacement:
@@ -223,18 +316,30 @@ class DecalPlacement:
         self.node, self.empty = node, empty
         self.new_decal, self.new_projector = new_decal, new_projector
         self.original_basis = empty.matrix_basis.copy()
+        self.original_scale = empty.scale.copy()
+        self.original_location = empty.location.copy()
+        self.original_rotation = tuple(getattr(empty, _rotation_channel(empty)))
         self.original_parent = empty.parent
         self.original_parent_inv = empty.matrix_parent_inverse.copy()
         self.depth = {name: node.inputs[name].default_value for name in ("Depth Front", "Depth Back")
                       if name in node.inputs and not node.inputs[name].is_linked}
         self.original_depth = self.depth.copy()
         context.view_layer.update()
-        self.position, rotation, scale = empty.matrix_world.decompose()
-        self.normal = rotation @ Vector((0, 0, 1))
+        world = empty.matrix_world
+        axes = world.to_3x3()
+        self.position = world.translation
+        self.flip_x, self.flip_y = empty.scale.x < 0, empty.scale.y < 0
+        mirrored = axes.determinant() < 0
+        if (self.flip_x != self.flip_y) != mirrored:
+            self.flip_x, self.flip_y = mirrored, False
+        self.original_flip_x, self.original_flip_y = self.flip_x, self.flip_y
+        self.normal = axes.col[2].normalized() if axes.col[2].length else world.to_quaternion() @ Vector((0, 0, 1))
+        direction = axes.col[0].normalized() * (-1 if self.flip_x else 1)
         frame = projector_matrix(self.position, self.normal, 0.0, (1, 1, 1))
-        self.spin = math.atan2(frame.to_3x3().col[1].dot(rotation @ Vector((1, 0, 0))),
-                               frame.to_3x3().col[0].dot(rotation @ Vector((1, 0, 0))))
-        self.scale = [max(1e-4, abs(value)) for value in scale]
+        self.spin = math.atan2(frame.to_3x3().col[1].dot(direction), frame.to_3x3().col[0].dot(direction))
+        self.original_spin = self.spin
+        self.scale = [max(1e-4, axis.length) for axis in axes.col]
+        self.original_frame = self.position.copy(), self.normal.copy(), self.scale.copy()
 
     def close(self, context):
         _ACTIVE_PLACEMENTS.discard(self)
@@ -253,6 +358,13 @@ class DecalPlacement:
             self.empty.parent = self.original_parent
             self.empty.matrix_parent_inverse = self.original_parent_inv
             self.empty.matrix_basis = self.original_basis
+            self.empty.location = self.original_location
+            self.empty.scale = self.original_scale
+            setattr(self.empty, _rotation_channel(self.empty), self.original_rotation)
+            self.flip_x, self.flip_y = self.original_flip_x, self.original_flip_y
+            self.spin = self.original_spin
+            self.position, self.normal, self.scale = self.original_frame
+            self.depth = self.original_depth.copy()
             if self.new_decal:
                 group = self.node.node_tree
                 self.tree.nodes.remove(self.node)
@@ -270,8 +382,10 @@ class DecalPlacement:
             self.close(context)
 
     def update(self, context):
-        matrix = projector_matrix(self.position, self.normal, self.spin, self.scale)
+        matrix = projector_matrix(self.position, self.normal, self.spin, self.scale,
+                                  flip_x=self.flip_x, flip_y=self.flip_y)
         self.empty.matrix_world = matrix
+        _preserve_flip_axes(self.empty, self.flip_x, self.flip_y)
         for name, value in self.depth.items():
             self.node.inputs[name].default_value = value
         _redraw(context)
@@ -383,7 +497,16 @@ class DecalPlacement:
         if event.type in {"RIGHTMOUSE", "ESC"}:
             self.cancel(context)
             return {"FINISHED"} if self.stamps else {"CANCELLED"}
-        if event.type in {"S", "R", "D"}:
+        if event.type in {"X", "Y"}:
+            if event.type == "X":
+                self.flip_x = not self.flip_x
+            else:
+                self.flip_y = not self.flip_y
+            self.update(context)
+        elif event.type in {"ZERO", "NUMPAD_0"} or (event.type == "R" and getattr(event, "alt", False)):
+            self.spin = 0.0
+            self.update(context)
+        elif event.type in {"S", "R", "D"}:
             channel = {"S": "Size", "R": "Spin", "D": "Depth"}[event.type]
             self.drag = channel if self.drag != channel else ""
             self.last_mouse_x = event.mouse_x

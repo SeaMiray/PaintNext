@@ -1,5 +1,6 @@
 """Refreshed UI panels, pie menus, and popovers for 3D Blend Painter."""
 
+from .common import BP_MT_ChannelViewer
 from .pie_menu import (
     BP_MT_AttributePickerMenu,
     BP_MT_AutoFrameMenu,
@@ -27,6 +28,7 @@ from .view3d_panels import (
 )
 
 UI_CLASSES: tuple[type, ...] = (
+    BP_MT_ChannelViewer,
     BP_MT_AttributePickerMenu,
     BP_MT_AutoFrameMenu,
     BP_MT_MathMenu,

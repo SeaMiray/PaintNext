@@ -153,6 +153,7 @@ class BP_PT_ShaderLibrary(Panel):
         crow.prop(props, "library_section", text="")
         crow.prop(props, "library_auto_add", text="", icon="AUTO", toggle=True)
         crow.operator("bp.refresh_node_library", text="", icon="FILE_REFRESH")
+        crow.operator("bp.generate_builtin_thumbs", text="", icon="RENDER_RESULT")
 
         # Resolve active item and hydrate only its full-resolution preview on demand
         active_item = props.library_active_item

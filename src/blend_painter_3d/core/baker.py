@@ -1321,6 +1321,16 @@ def _resolve_height_socket(
     guard: _BakeStateGuard,
 ) -> bpy.types.NodeSocket:
     """Trace Height signal from Base Color node, Normal Bump/Height Stack, or Displacement output."""
+    source = _find_height_socket(nt, bsdf_node, guard)
+    if source is not None:
+        if getattr(guard, "height_output", None) is not None:
+            guard.height_source_found = True
+        return source
+    guard.missing_height_warning = True
+    return _make_temp_const(nt, guard, "VALUE", 0.0)
+
+
+def _find_height_socket(nt, bsdf_node, guard):
     bc_src = _follow_reroutes(bsdf_node.inputs.get("Base Color"))
     if bc_src is not None:
         for hname in ("Height", "Height map", "Height Map"):
@@ -1367,23 +1377,22 @@ def _resolve_height_socket(
                     return acc_sock
         break
 
-    # Fall back to active Material Output Displacement input
-    mat_out = _find_active_output(nt)
-    if mat_out is not None:
-        disp_src = _follow_reroutes(mat_out.inputs.get("Displacement"))
-        if disp_src is not None:
-            if disp_src.node.type == "DISPLACEMENT":
-                dh_in = disp_src.node.inputs.get("Height")
-                dh_src = _follow_reroutes(dh_in)
-                if dh_src is not None:
-                    return dh_src
-                if dh_in is not None:
-                    return _make_temp_const(nt, guard, "VALUE", dh_in.default_value)
-            else:
-                return disp_src
+    # The viewer may be resolving a different engine-specific output than the baker.
+    mat_out = getattr(guard, "height_output", None)
+    if mat_out is None or mat_out.id_data != nt:
+        mat_out = _find_active_output(nt)
+    return _resolve_displacement_height_socket(nt, mat_out, guard)
 
-    guard.missing_height_warning = True
-    return _make_temp_const(nt, guard, "VALUE", 0.0)
+
+def _resolve_displacement_height_socket(nt, material_output, guard):
+    source = _follow_reroutes(material_output.inputs.get("Displacement")) if material_output else None
+    if source is None or source.node.type != "DISPLACEMENT":
+        return source
+    height = source.node.inputs.get("Height")
+    linked_height = _follow_reroutes(height)
+    if linked_height is not None:
+        return linked_height
+    return _make_temp_const(nt, guard, "VALUE", height.default_value) if height is not None else None
 
 
 def _clone_group_for_bake(
@@ -1530,6 +1539,8 @@ def _extract_channel_socket(
     sock_name, kind, fallback_val = _BSDF_CHANNEL_MAP[channel_key]
     from_sock = _follow_reroutes(shader_in_sock)
     if from_sock is None:
+        if channel_key == "Height" and getattr(guard, "height_output", None) is not None:
+            return _make_temp_const(nt, guard, kind, fallback_val)
         raise RuntimeError("Unlinked shader input in active Surface graph.")
     node = from_sock.node
     stack_key = tuple(f.orig_group.as_pointer() for f in group_stack)
@@ -1708,6 +1719,8 @@ def _extract_channel_socket(
         frame.outer_nt.links.new(outer_ext, proxy_in)
         return _finish(gin_out)
 
+    if channel_key == "Height" and getattr(guard, "height_output", None) is not None:
+        return _finish(_make_temp_const(nt, guard, kind, fallback_val))
     raise RuntimeError(f"Unsupported shader node '{node.name}' ({node.type}) for PBR channel baking.")
 
 

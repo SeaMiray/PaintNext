@@ -197,6 +197,7 @@ def scan_thumbnail_index(force: bool = False) -> list[tuple[str, str, Path]]:
     if force:
         _FILTERED_ENUM_KEY = None
 
+    from .builtin_thumbs import get_cached_builtin_thumb
     from .library_loader import discover_external_blend_groups, resolve_external_library_path
     from .utility_nodes import list_builtin_utility_entries
 
@@ -209,7 +210,7 @@ def scan_thumbnail_index(force: bool = False) -> list[tuple[str, str, Path]]:
         icon_path = ICONS_DIR / f"{icon_name}.png"
         if not icon_path.is_file():
             icon_path = fallback_icon
-        entries.append((cat_id, node_name, icon_path))
+        entries.append((cat_id, node_name, get_cached_builtin_thumb(node_name) or icon_path))
         _THUMB_TAGS[cat_id, node_name] = tuple(t.casefold() for t in tags)
         if node_name not in _STABLE_NODE_IDS:
             _STABLE_NODE_IDS[node_name] = len(_STABLE_NODE_IDS) + 1

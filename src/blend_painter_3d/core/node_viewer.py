@@ -16,6 +16,7 @@ CHANNEL_ITEMS = (
     ("NORMAL_WORLD", "World Normal", "View world-space XYZ mapped into RGB"),
     ("EMISSION", "Emission", "View emitted radiance"),
     ("ALPHA", "Alpha", "View opacity"),
+    ("HEIGHT", "Height", "View height / bump map"),
 )
 _CHANNELS = {
     "BASE_COLOR": "Color",
@@ -23,7 +24,9 @@ _CHANNELS = {
     "METALLIC": "Metallic",
     "EMISSION": "EmissionRadiance",
     "ALPHA": "Alpha",
+    "HEIGHT": "Height",
 }
+_CLIP_CHANNELS = {"ROUGHNESS", "METALLIC", "ALPHA", "HEIGHT"}
 
 
 @dataclass
@@ -32,12 +35,17 @@ class _Preview:
     mode: str
     node: bpy.types.Node | None = None
     clip_check: bool = False
+    output_index: int = 0
+    output_name: str = ""
     backups: list = field(default_factory=list)
     temp_nodes: list = field(default_factory=list)
     temp_node_groups: list = field(default_factory=list)
     edit_tree: object = None
     chain_spec: tuple = ()
     temp_iface_sockets: list = field(default_factory=list)
+    missing_height_warning: bool = False
+    height_output: bpy.types.Node | None = None
+    height_source_found: bool = False
 
     def add_node(self, tree, node_type, suffix):
         node = tree.nodes.new(node_type)
@@ -88,6 +96,18 @@ def _get_live_preview(mat):
 def preview_mode(mat):
     preview = _get_live_preview(mat)
     return preview.mode if preview else ""
+
+
+def preview_info(mat) -> tuple[str, str, str]:
+    """Return the active preview mode, selected node label and output name."""
+    preview = _get_live_preview(mat)
+    if preview is None:
+        return "", "", ""
+    try:
+        label = (preview.node.label or preview.node.name) if preview.node else ""
+    except ReferenceError:
+        label = ""
+    return preview.mode, label, preview.output_name
 
 
 def _cleanup_preview(preview):
@@ -146,6 +166,8 @@ def restore_solo_preview(mat):
 
 @persistent
 def restore_all_solo_previews(*_args):
+    if _args and isinstance(_args[0], bpy.types.Scene) and _args[0].get("bp_builtin_thumb_scene"):
+        return
     for pointer in tuple(_ACTIVE_PREVIEWS.keys()):
         preview = _ACTIVE_PREVIEWS.pop(pointer, None)
         if preview is not None:
@@ -227,7 +249,7 @@ def _on_save_pre(*_args):
             _SAVED_PREVIEW_SPECS.append({
                 "mat": preview.mat, "mode": preview.mode, "clip_check": preview.clip_check,
                 "edit_tree": preview.edit_tree, "node_name": preview.node.name if preview.node else "",
-                "chain_spec": preview.chain_spec,
+                "chain_spec": preview.chain_spec, "output_index": preview.output_index,
             })
         except ReferenceError:
             pass
@@ -247,7 +269,7 @@ def _on_save_post(*_args):
                 continue
             node = edit_tree.nodes.get(spec["node_name"]) if (edit_tree and spec["node_name"]) else None
             set_preview(bpy.context, spec["mode"], clip_check=spec["clip_check"], node=node,
-                        _mat=mat, _edit_tree=edit_tree, _chain=chain)
+                        _mat=mat, _edit_tree=edit_tree, _chain=chain, _output_index=spec["output_index"])
         except (ReferenceError, RuntimeError, KeyError):
             pass
 
@@ -345,21 +367,47 @@ def _clip_mask(preview, tree, source):
     return color
 
 
-def _solo_source(preview, tree, node):
+def _uses_bsdf_preview(node):
     nt = node.node_tree if node.type == "GROUP" else None
-    if nt and (nt.get("bp_is_layer") or nt.get("bp_is_mix_layers")
-               or nt.get("bp_decal_mode") == "PBR"):
+    return nt is not None and (nt.get("bp_is_layer") or nt.get("bp_is_mix_layers")
+                               or nt.get("bp_decal_mode") == "PBR")
+
+
+def _visible_outputs(node):
+    visible = [socket for socket in node.outputs
+               if socket.enabled and not socket.hide and not socket.is_unavailable and socket.type != "CUSTOM"]
+    if node.type == "GROUP" and node.node_tree and node.node_tree.get("bp_is_pattern_preset"):
+        return visible
+    preferred = [node.outputs.get(name) for name in ("Mask", "Color", "Fac", "Value")]
+    first = [socket for socket in preferred if socket in visible]
+    return first + [socket for socket in visible if socket not in first]
+
+
+def _encode_normal(preview, tree, source):
+    encode = preview.add_node(tree, "ShaderNodeVectorMath", "normal")
+    encode.operation = "MULTIPLY_ADD"
+    tree.links.new(source, encode.inputs[0])
+    encode.inputs[1].default_value = (0.5, 0.5, 0.5)
+    encode.inputs[2].default_value = (0.5, 0.5, 0.5)
+    return encode.outputs[0]
+
+
+def _solo_source(preview, tree, node):
+    if _uses_bsdf_preview(node):
         shader = preview.add_node(tree, "ShaderNodeBsdfPrincipled", "bsdf")
         connect_to_bsdf(tree, node, shader)
+        preview.output_name = shader.outputs[0].name
         return shader.outputs[0]
-    visible = [s for s in node.outputs if s.enabled and not s.hide and s.type != "CUSTOM"]
-    if not visible:
+    visible = _visible_outputs(node)
+    if preview.output_index >= len(visible):
         return None
-    source = next((node.outputs[name] for name in ("Mask", "Color", "Fac", "Value")
-                   if node.outputs.get(name) in visible), visible[0])
+    source = visible[preview.output_index]
+    preview.output_name = source.name
     if source.type == "SHADER":
         return source
-    if preview.clip_check:
+    if source.type == "VECTOR" and ("normal" in source.name.casefold() or source.name.casefold() == "tangent"):
+        source = _encode_normal(preview, tree, source)
+    elif preview.clip_check:
         source = _clip_mask(preview, tree, source)
     return _emission(preview, tree, source)
 
@@ -426,26 +474,51 @@ def _linked_nested_solo_source(preview, root, chain, node):
 
 
 def _channel_source(preview, tree, surface):
-    from .baker import _extract_channel_socket, _extract_normal_socket
+    from .baker import (
+        _extract_channel_socket, _extract_normal_socket, _follow_reroutes,
+        _resolve_displacement_height_socket,
+    )
 
+    if preview.mode == "HEIGHT":
+        preview.height_output = surface.node
+        preview.height_source_found = False
+        source = None
+        if _follow_reroutes(surface) is not None:
+            source = _extract_channel_socket(tree, surface, "Height", preview)
+        if not preview.height_source_found:
+            source = _resolve_displacement_height_socket(tree, surface.node, preview) or source
+        if source is None:
+            source = preview.add_node(tree, "ShaderNodeValue", "height_default").outputs[0]
+            source.default_value = 0.0
+        if preview.clip_check:
+            source = _clip_mask(preview, tree, source)
+        return _emission(preview, tree, source)
     if not surface.is_linked:
         return None
     if preview.mode != "NORMAL_WORLD":
         source = _extract_channel_socket(tree, surface, _CHANNELS[preview.mode], preview)
+        if preview.clip_check and preview.mode in _CLIP_CHANNELS:
+            source = _clip_mask(preview, tree, source)
         return _emission(preview, tree, source)
     source = _extract_normal_socket(tree, surface, preview)
     if source is None:
         geometry = preview.add_node(tree, "ShaderNodeNewGeometry", "geometry")
         source = geometry.outputs["Normal"]
-    encode = preview.add_node(tree, "ShaderNodeVectorMath", "normal")
-    encode.operation = "MULTIPLY_ADD"
-    tree.links.new(source, encode.inputs[0])
-    encode.inputs[1].default_value = (0.5, 0.5, 0.5)
-    encode.inputs[2].default_value = (0.5, 0.5, 0.5)
-    return _emission(preview, tree, encode.outputs[0])
+    return _emission(preview, tree, _encode_normal(preview, tree, source))
 
 
-def set_preview(context, mode, *, clip_check=False, node=None, _mat=None, _edit_tree=None, _chain=None):
+def refresh_clip_check(context, clip_check):
+    mat = get_active_material(context)
+    preview = _get_live_preview(mat)
+    if preview is not None and preview.clip_check != clip_check:
+        chain = [(tree, tree.nodes.get(name)) for tree, name in preview.chain_spec]
+        if all(group is not None for _tree, group in chain):
+            set_preview(context, preview.mode, clip_check=clip_check, node=preview.node, _mat=mat,
+                        _edit_tree=preview.edit_tree, _chain=chain, _output_index=preview.output_index)
+
+
+def set_preview(context, mode, *, clip_check=False, node=None, _mat=None, _edit_tree=None,
+                _chain=None, _output_index=None):
     from .paint_masks import restore_paint_preview
 
     mat = _mat or get_active_material(context)
@@ -454,6 +527,8 @@ def set_preview(context, mode, *, clip_check=False, node=None, _mat=None, _edit_
     tree = mat.node_tree
     current = _get_live_preview(mat)
     edit_tree = None
+    output_index = 0 if _output_index is None else _output_index
+    finish_solo = False
     if mode == "SOLO":
         edit_tree = _edit_tree or get_edit_node_tree(context, allow_linked=True)
         selected = node or (edit_tree.nodes.active if edit_tree is not None else None)
@@ -461,18 +536,28 @@ def set_preview(context, mode, *, clip_check=False, node=None, _mat=None, _edit_
             node = selected if selected and selected.id_data == edit_tree else None
         else:
             node = selected if selected and selected.select and selected.id_data == edit_tree else None
+        same_node = node is not None and current and current.mode == "SOLO" and current.node == node
+        if same_node and edit_tree != tree and _output_index is None:
+            from .baker import _resolve_nested_group_chain
+
+            if _chain is None:
+                _chain = _resolve_nested_group_chain(context, tree, edit_tree)
+            same_node = bool(_chain) and current.chain_spec == tuple(
+                (parent, group.name) for parent, group in _chain
+            )
+        if same_node and _output_index is None:
+            output_index = current.output_index + 1
+            finish_solo = _uses_bsdf_preview(node) or output_index >= len(_visible_outputs(node))
     restored = restore_solo_preview(mat)
     if mode == "MATERIAL":
         return True
-    if mode == "SOLO" and (node is None or (
-        current and current.node == node and current.clip_check == clip_check
-    )):
+    if mode == "SOLO" and (node is None or finish_solo):
         return restored
     if not _outputs(tree):
         return False
     if mat.get("bp_paint_prev_active"):
         restore_paint_preview(mat)
-    preview = _Preview(mat, mode, node, clip_check, edit_tree=edit_tree)
+    preview = _Preview(mat, mode, node, clip_check, output_index=output_index, edit_tree=edit_tree)
     active = tree.nodes.active
     global _EVER_USED_IN_SESSION
     _EVER_USED_IN_SESSION = True
